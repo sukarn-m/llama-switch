@@ -116,7 +116,7 @@ llama-server sends nothing on a streamed request while it processes the prompt, 
 The backends run **Unsloth Studio's prebuilt llama.cpp**, not a locally built
 one: `~/.unsloth/llama.cpp/llama-server` (a symlink into
 `~/.unsloth/llama.cpp/build/bin/`). It is the `unslothai/llama.cpp` fork tag
-`b12588-mix-c0c3de8` (upstream base `b12588`, commit 883286076; updated by Unsloth Studio on 2026-11-21), built against the CUDA 13.3
+`b13171-mix-036ab38` (upstream base `b13171`, commit 368fbb730; updated by Unsloth Studio on 2026-12-21; `BUILD_INFO.txt` in that directory), built against the CUDA 13.3
 toolkit.
 
 - **Runtime deps:** only `libcudart.so.13`, `libcublas.so.13` and
@@ -135,26 +135,23 @@ toolkit.
 - **Unsloth Studio owns that directory.** Do not edit or replace files under
   `~/.unsloth/llama.cpp/`: Unsloth Studio manages them and may replace them
   on its own updates.
-- **One model uses a patched build.** `inkling-2-mini` sets `binary:` to
-  `~/sources/llama.cpp-inkling/src/build/bin/llama-server`: Unsloth's exact
-  b12588 source (release asset `llama.cpp-source-commit-883286076...tar.gz`,
-  checked against `llama-prebuilt-sha256.json`) plus a 33-line patch (`git diff`
-  in that `src/`). Stock b12588 only uses Inkling 2's banded flash-attention
-  kernel with f16/bf16 KV; with the q8_0 cache it builds a dense per-head bias
-  that grows with context × ubatch and forces `-ub 128` at 262k. The patch lets
-  the banded MMA kernel take q8_0/q5_0/q4_0 K/V (it already converts them to
-  F16 per call), which allows `-ub 512` and about 2.7× faster prompt
-  processing at long context; greedy output matches stock within run-to-run
-  noise. To rebuild (for example on a newer Unsloth release), download that
-  release's source asset, re-apply the diff, and build in the throwaway
-  distrobox `llama-build` (`docker.io/nvidia/cuda:13.3.1-devel-ubuntu22.04`):
-  `unset NVCC_CCBIN` first (the host profile sets `g++-15`, which the box lacks), then
-  `cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
-  -DCMAKE_CUDA_ARCHITECTURES="75;86" -DGGML_CUDA_NCCL=OFF -DLLAMA_CURL=OFF
-  -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF
-  -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined && ninja -C build llama-server`
-  (about 15 minutes; the linker flag is needed because the box has no
-  `libcuda.so.1`). Unsloth Studio's updates do not touch this build.
+- **No model needs a patched build any more.** Until 2026-12-22
+  `inkling-2-mini` ran our own patched b12588 build (since removed),
+  because stock b12588 did not use Inkling 2's banded flash-attention kernel
+  with a q8_0 KV cache. b13171 supports quantized K/V there natively (see
+  `use_banded` in `src/models/inkling2.cpp`), so the model uses
+  `backend.binary` like the others. Measured the same day against the
+  patched build: 70.5 vs 44.9 t/s on short prompts, 809 vs 569 t/s prompt
+  processing at 238k tokens, and about 3 GB more free on GPU0. b13171 caps
+  images at 1024 tokens by default; raising it with `--image-max-tokens` did
+  not improve Inkling's Hindi OCR.
+- **b13171 additions used here:** `--ple`/`--shard` loads an extra GGUF
+  shard such as Qwen4's n-gram ("engram") table from any path, and
+  `--lazy-mode on` reads the rows of large per-layer embedding tables from
+  disk on demand instead of keeping them in RAM (default `auto`: tensors
+  over 4 GiB). The engine also runs a "fit" step at load; it does not
+  change a user-set context or tensor split, but read its log lines if a
+  load behaves unexpectedly (`-fit off` disables it).
 - **The CLI is flag-compatible** with the ai-dock build it replaced (the
   `--help` output was byte identical at the time of the swap), so the flags in
   `config/config.yaml` carry over unchanged.
