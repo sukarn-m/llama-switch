@@ -2,7 +2,7 @@
 """Start a test llama-server for a model from config/config.yaml.
 
 The argument list is built the same way llama-switch builds it
-(ModelConfig.BuildArgs in src/config.go): model fields, then
+(llamaServerEngine.BuildArgs in src/engine_llama.go): model fields, then
 backend.common_args minus flags the model overrides, then extra_args.
 On top of that you can change flags for the experiment:
 

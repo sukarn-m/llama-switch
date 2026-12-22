@@ -89,6 +89,7 @@ type ModelConfigSnapshot struct {
 	ExtraArgs      []string `json:"extra_args"`
 	CommonArgs     []string `json:"common_args"`
 	// Per-model runtime override fields (affect VRAM when set)
+	Engine string   `json:"engine,omitempty"`
 	Binary string   `json:"binary,omitempty"`
 	Args   []string `json:"args,omitempty"`
 	Env    []string `json:"env,omitempty"`
@@ -258,15 +259,10 @@ func modelFileSizeMB(mc *ModelConfig) int {
 }
 
 // validateVRAMMeasurement checks whether a profiled VRAM figure is
-// plausible. The measured VRAM must be at least as large as the model
-// file (weights alone exceed that), plus a small floor to catch
-// near-zero measurements from corrupted deltas. Returns nil if the
-// measurement is plausible, or an error explaining why it's rejected.
-//
-// For models using custom binaries (non-llama-server backends where
-// Path may be empty or point to a HuggingFace model ID rather than a
-// local file), the file-size check is skipped — only the minimum floor
-// applies.
+// plausible: at least a small floor, to catch near-zero measurements from
+// corrupted deltas, and at least the engine's lower bound for the model
+// (Engine.MinVRAMMB), if it has one. Returns nil if the measurement is
+// plausible, or an error explaining why it's rejected.
 func validateVRAMMeasurement(mc *ModelConfig, measuredMB int) error {
 	const minPlausible = 256 // 256 MB floor for any real model
 
@@ -274,13 +270,8 @@ func validateVRAMMeasurement(mc *ModelConfig, measuredMB int) error {
 		return fmt.Errorf("measured %d MB is below %d MB floor — likely a corrupted measurement", measuredMB, minPlausible)
 	}
 
-	// Only validate against file size for llama-server models (local .gguf file).
-	// Custom-binary models may not have a local Path.
-	if mc.Binary == "" && mc.Path != "" {
-		fileMB := modelFileSizeMB(mc)
-		if fileMB > 0 && measuredMB < fileMB {
-			return fmt.Errorf("measured %d MB is less than model file size %d MB — model may not have fully loaded", measuredMB, fileMB)
-		}
+	if minMB := mc.engine().MinVRAMMB(mc); measuredMB < minMB {
+		return fmt.Errorf("measured %d MB is less than model file size %d MB — model may not have fully loaded", measuredMB, minMB)
 	}
 
 	return nil
@@ -308,6 +299,7 @@ func (m *ModelConfig) Snapshot(commonArgs []string) ModelConfigSnapshot {
 		CacheRAM:       m.CacheRAM,
 		ExtraArgs:      m.ExtraArgs,
 		CommonArgs:     commonArgs,
+		Engine:         m.Engine,
 		Binary:         m.Binary,
 		Args:           m.Args,
 		Env:            envKeys,
@@ -324,6 +316,7 @@ func (s ModelConfigSnapshot) Equal(other ModelConfigSnapshot) bool {
 		s.Parallel != other.Parallel ||
 		s.TensorSplit != other.TensorSplit ||
 		s.CtxCheckpoints != other.CtxCheckpoints ||
+		s.Engine != other.Engine ||
 		s.Binary != other.Binary {
 		return false
 	}

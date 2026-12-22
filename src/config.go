@@ -74,10 +74,10 @@ type BackendConfig struct {
 	CacheRAM       int               `yaml:"cache_ram"`
 
 	// APIKey, when set, is the credential the backends require. The proxy
-	// passes it to llama-server via LLAMA_API_KEY and sends it on every
-	// request, so no other local process can use a backend directly and
-	// bypass the proxy's routing and VRAM management. Only applied to
-	// models that run llama-server itself.
+	// passes it in the environment variable the model's engine names
+	// (Engine.APIKeyEnv) and sends it on every request, so no other local
+	// process can use a backend directly and bypass the proxy's routing
+	// and VRAM management. Not applied when the engine names none.
 	APIKey string `yaml:"api_key"`
 }
 
@@ -94,12 +94,16 @@ type ModelConfig struct {
 	CacheRAM       *int     `yaml:"cache_ram"`
 	ExtraArgs      []string `yaml:"extra_args"`
 
-	// ── Per-model runtime override (for non-llama-server backends) ──
-	// When Binary is set, it overrides backend.binary for this model.
-	// When Args is set, it replaces BuildArgs() output entirely (no
-	// -m/--mmproj/-c/etc flags are generated). The {port} placeholder
-	// in each arg is replaced with the dynamically assigned port.
-	// HealthPath overrides the /health endpoint (default: /health).
+	// Engine names the kind of server this model runs on (see engine.go).
+	// Unset means "generic" when Args is set, else "llama-server".
+	Engine string `yaml:"engine"`
+
+	// ── Per-model runtime override ──
+	// When Binary is set, it overrides the engine's default binary.
+	// When Args is set, it replaces the engine's generated command line
+	// entirely. The {port} placeholder in each arg is replaced with the
+	// dynamically assigned port.
+	// HealthPath overrides the engine's health endpoint.
 	// Env is merged on top of backend.env for per-model overrides.
 	Binary     string            `yaml:"binary"`
 	Args       []string          `yaml:"args"`
@@ -299,10 +303,11 @@ func (c *Config) Validate() error {
 		}
 		seenID[m.ID] = true
 
-		// For llama-server models (no custom binary/args), Path is required.
-		// Custom-binary models may not have a local path.
-		if m.Binary == "" && len(m.Args) == 0 && m.Path == "" {
-			return fmt.Errorf("model %s has empty path (required for llama-server models)", m.ID)
+		if _, ok := engines[m.engineName()]; !ok {
+			return fmt.Errorf("model %s has unknown engine %q (known: %s)", m.ID, m.Engine, engineNames())
+		}
+		if err := m.engine().ValidateModel(m); err != nil {
+			return err
 		}
 
 		if m.Name != "" {
@@ -357,9 +362,8 @@ func setEnv(env []string, name, value string) []string {
 
 // BuildArgs constructs the CLI args for launching this model's backend.
 // If m.Args (the "args" YAML field) is set, it is used verbatim (after
-// expansion and {port} substitution), bypassing all llama-server-specific
-// flag construction. Otherwise, llama-server-style args are built from the
-// individual model fields.
+// expansion and {port} substitution). Otherwise the model's engine builds
+// them from the individual model fields.
 func (m *ModelConfig) BuildArgs(common []string, port int) []string {
 	// Raw args mode: use the args list directly, substituting {port}.
 	if len(m.Args) > 0 {
@@ -372,116 +376,26 @@ func (m *ModelConfig) BuildArgs(common []string, port int) []string {
 		return args
 	}
 
-	// llama-server mode: build args from individual fields.
-	args := []string{"-m", expand(m.Path)}
-
-	if m.Mmproj != "" {
-		args = append(args, "--mmproj", expand(m.Mmproj))
-	}
-	if m.Name != "" {
-		args = append(args, "--alias", m.Name)
-	}
-	args = append(args, "-c", strconv.Itoa(m.ContextSize))
-	if m.Parallel != 0 {
-		args = append(args, "--parallel", strconv.Itoa(m.Parallel))
-	}
-	if len(m.Devices) > 0 {
-		args = append(args, "--device", strings.Join(m.Devices, ","))
-	}
-	if m.TensorSplit != "" {
-		args = append(args, "--tensor-split", m.TensorSplit)
-	}
-	if m.CtxCheckpoints != 0 {
-		args = append(args, "--ctx-checkpoints", strconv.Itoa(m.CtxCheckpoints))
-	}
-	if m.CacheRAM != nil {
-		args = append(args, "--cache-ram", strconv.Itoa(*m.CacheRAM))
-	}
-
-	// Dynamic host/port (always loopback for backend)
-	args = append(args, "--host", "127.0.0.1", "--port", strconv.Itoa(port))
-
-	// Common args from config, minus any flag the model overrides in
-	// extra_args (llama-server warns when a flag is repeated).
-	args = append(args, dropOverriddenArgs(common, m.ExtraArgs)...)
-
-	// Model-specific extra args
-	args = append(args, m.ExtraArgs...)
-
-	return args
-}
-
-// argFlagName reports whether tok is a command-line flag and returns its
-// name without any "=value" suffix. Negative numbers ("-1") are values, not
-// flags.
-func argFlagName(tok string) (string, bool) {
-	if !strings.HasPrefix(tok, "-") || len(tok) == 1 {
-		return "", false
-	}
-	if _, err := strconv.ParseFloat(tok, 64); err == nil {
-		return "", false
-	}
-	if i := strings.IndexByte(tok, '='); i > 0 {
-		tok = tok[:i]
-	}
-	return tok, true
-}
-
-// dropOverriddenArgs returns common with every flag (and its values) removed
-// that also appears in override, so a per-model extra_args flag replaces the
-// backend-level common_args one instead of being passed twice. A flag's values
-// are the tokens that follow it up to the next flag.
-func dropOverriddenArgs(common, override []string) []string {
-	overridden := map[string]bool{}
-	for _, tok := range override {
-		if name, ok := argFlagName(tok); ok {
-			overridden[name] = true
-		}
-	}
-	if len(overridden) == 0 {
-		return common
-	}
-	out := make([]string, 0, len(common))
-	skipping := false
-	for _, tok := range common {
-		if name, ok := argFlagName(tok); ok {
-			skipping = overridden[name]
-		}
-		if !skipping {
-			out = append(out, tok)
-		}
-	}
-	return out
-}
-
-// runsLlamaServer reports whether this model is served by llama-server
-// itself, as opposed to a custom binary or a raw args list. Only
-// llama-server models understand the --api-key flag.
-func (m *ModelConfig) runsLlamaServer() bool {
-	return m.Binary == "" && len(m.Args) == 0
+	return m.engine().BuildArgs(m, common, port)
 }
 
 // ResolveBinary returns the binary path to use for this model. If the
 // model has a per-model Binary override, it is used (with expansion and
-// PATH lookup). Otherwise the backend-level binary is resolved.
+// PATH lookup). Otherwise the engine's default binary is resolved.
 func (m *ModelConfig) ResolveBinary(b *BackendConfig) (string, error) {
 	if m.Binary != "" {
-		bin := expand(m.Binary)
-		if filepath.IsAbs(bin) {
-			return bin, nil
-		}
-		return exec.LookPath(bin)
+		return lookupBinary(m.Binary)
 	}
-	return b.ResolveBinary()
+	return lookupBinary(m.engine().DefaultBinary(b))
 }
 
 // HealthEndpoint returns the health check path for this model, defaulting
-// to "/health" if not overridden.
+// to the engine's if not overridden.
 func (m *ModelConfig) HealthEndpoint() string {
 	if m.HealthPath != "" {
 		return m.HealthPath
 	}
-	return "/health"
+	return m.engine().DefaultHealthPath()
 }
 
 // BuildModelEnv constructs the full environment for the backend process,
@@ -511,9 +425,14 @@ func (m *ModelConfig) BuildModelEnv(b *BackendConfig) []string {
 	return env
 }
 
-// resolveBinary returns the expanded binary path, checking PATH if needed.
+// ResolveBinary returns the backend-level binary path.
 func (b *BackendConfig) ResolveBinary() (string, error) {
-	bin := expand(b.Binary)
+	return lookupBinary(b.Binary)
+}
+
+// lookupBinary expands a binary path, checking PATH if it is not absolute.
+func lookupBinary(bin string) (string, error) {
+	bin = expand(bin)
 	if filepath.IsAbs(bin) {
 		return bin, nil
 	}

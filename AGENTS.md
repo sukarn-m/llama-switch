@@ -19,8 +19,10 @@ The repo is split into `src/`, `config/` and `bin/`, plus a `tools/ctxtest/` tes
 | Path | Responsibility |
 |------|----------------|
 | `src/main.go` | CLI entry point (`serve`, `profile`, `models`, `status`, `help`), usage text, graceful shutdown, VRAM profiling loop. `profileSingle` returns `(int, []int, error)` — total VRAM and per-GPU slice. |
-| `src/config.go` | YAML config types (`Config`, `ServerConfig`, `BackendConfig`, `ModelConfig`), loading, defaults, `~`/`$VAR` path expansion, llama-server argument & env building. |
-| `src/backend.go` | `Backend` (one llama-server process) and `BackendManager` (lifecycle, port allocation, health checks, LRU eviction, idle sweeper). Core of the system. |
+| `src/config.go` | YAML config types (`Config`, `ServerConfig`, `BackendConfig`, `ModelConfig`), loading, defaults, `~`/`$VAR` path expansion, env building; raw `args`, binary and health-path resolution. |
+| `src/engine.go` | `Engine` interface, engine registry and selection, `genericEngine` (see [Engines](#engines)). |
+| `src/engine_llama.go` | `llamaServerEngine`: everything specific to llama-server (flag building, path/API-key/VRAM rules, prompt progress). |
+| `src/backend.go` | `Backend` (one backend server process) and `BackendManager` (lifecycle, port allocation, health checks, LRU eviction, idle sweeper). Core of the system. |
 | `src/promptprogress.go` | Prompt-progress keepalive: adds `return_progress` to streamed chat requests and rewrites llama-server's progress chunks (see [Prompt-progress keepalive](#prompt-progress-keepalive)). |
 | `src/proxy.go` | `ProxyServer` — the client-facing HTTP server. Routing, model extraction from request body, streaming/non-streaming forwarding, hop-by-hop header stripping. Also contains the model handler hook (`forwardWithHandler`) and `forceNonStream` helper for models that need response post-processing. |
 | `src/chandra_handler.go` | **Model handler module** for Chandra 2 OCR. Implements the `ModelHandler` interface: intercepts backend responses, extracts HTML from `content`/`reasoning_content`, converts to markdown, fixes Devanagari conjunct errors, strips chain-of-thought. Self-contained — can be removed cleanly (see [Model handlers](#model-handlers)). |
@@ -71,12 +73,36 @@ Client ──HTTP──▶ ProxyServer (:8080)
 - Backends are addressed only on loopback (`127.0.0.1`); the public listener binds to the configured `host` (set in `config.yaml`).
 - The idle sweeper goroutine (`idleSweeper`) unloads any backend untouched for `idle_timeout_minutes`, polled every `sweep_interval_seconds`.
 
+## Engines
+
+An engine is the kind of server a model runs on. Everything specific to one server program sits behind the `Engine` interface in `src/engine.go`; `backend.go`, `proxy.go` and `vram.go` must not test for a particular engine.
+
+| Engine | Selected when | Behaviour |
+|--------|---------------|-----------|
+| `llama-server` | default | Builds llama-server flags from the model fields and `backend.common_args`, passes the backend key in `LLAMA_API_KEY`, checks measured VRAM against the `.gguf` size, adds the prompt-progress keepalive |
+| `generic` | the model has raw `args` | Runs `args` as given; no backend API key, no request changes |
+
+A model's optional `engine` field overrides the choice. Two cases where that matters:
+
+- **Own `binary`, no `engine`, no `args`:** it gets llama-server flags and prompt progress, but not the API key, the path requirement or the file-size check, because the binary might not really be llama-server. `engine: llama-server` turns those on.
+- **Raw `args` that do run llama-server:** `engine: llama-server` turns on the API key and prompt progress; `args` are still used verbatim.
+
+`engine` is part of the VRAM cache snapshot, so setting it on a profiled model makes its cached measurement stale.
+
+**To add an engine:** create `src/engine_<name>.go` with a type that embeds `genericEngine`, override what differs (`Name`, `ValidateModel`, `DefaultBinary`, `BuildArgs`, `DefaultHealthPath`, `APIKeyEnv`, `MinVRAMMB`, `PrepareRequest`), and register it in `engines`. `TestThirdEngineEndToEnd` in `src/engine_test.go` is a small working example. Points to know:
+
+- `backend.common_args` are llama-server flags in practice; `BuildArgs` receives them and may ignore them. `backend.env` still applies to every model.
+- A server that checks the request's `model` value (vLLM does) needs `PrepareRequest` to rewrite it, since clients may send the model's id or its name in any case.
+- Forwarded paths are one global allow-list (`defaultForwardPaths` in `src/security.go`), not per engine.
+- GPU accounting is NVIDIA only (`nvidia-smi`, `CUDA<n>` device names).
+
 ## Per-model runtime override
 
 Models can use a different binary than `backend.binary`, with their own arguments, environment, and health endpoint. This allows running non-llama-server backends (e.g. vLLM, Python servers) alongside regular GGUF models. Set these optional fields in a model's config:
 
 | Field | Purpose | Default |
 |-------|---------|---------|
+| `engine` | Kind of server (see [Engines](#engines)) | `generic` if `args` is set, else `llama-server` |
 | `binary` | Per-model binary path (overrides `backend.binary`) | `backend.binary` |
 | `args` | Raw args list with `{port}` placeholder, bypasses llama-server flag construction | `BuildArgs()` output |
 | `health_path` | Custom health check endpoint | `/health` |
@@ -107,7 +133,7 @@ llama-server sends nothing on a streamed request while it processes the prompt, 
 `src/promptprogress.go` fixes this in the proxy. For a streamed request on `/v1/chat/completions` or `/chat/completions` whose body does not set `return_progress`, `forward()` adds `"return_progress": true`. llama-server then sends a progress-only chunk (`delta` `{"role":"assistant","content":null}` plus a `prompt_progress` member) immediately and after each prompt batch. `streamSSE` rewrites them: the first becomes an ordinary opening chunk without `prompt_progress` (so clients see a standard data event within about a second), later ones become `: prompt progress processed=P total=T cache=C` comments (llama-server's raw values), and everything from the first token on passes through unchanged.
 
 - A client that sets `return_progress` itself gets llama-server's chunks untouched.
-- Models with raw `args` are skipped (they may not be llama-server). `server.stream_prompt_progress: false` turns the feature off.
+- Only the `llama-server` engine does this, so models with raw `args` are skipped unless they set `engine: llama-server`. `server.stream_prompt_progress: false` turns the feature off.
 - Trade-off: once the opening chunk is out, a client can no longer treat the backend as silent, so a backend that hangs mid-prompt is caught only by the client's overall timeout, not by a first-event gate.
 - Non-streamed requests are unchanged: headers still arrive only when the response is complete.
 
@@ -292,7 +318,7 @@ any model whose config changed.
 
 - `server`: `host`, `port`, `backend_port_start/end`, `max_models`, `idle_timeout_minutes`, `health_timeout_seconds`, `sweep_interval_seconds`, `stream_prompt_progress` (default true; see [Prompt-progress keepalive](#prompt-progress-keepalive)).
 - `backend`: `binary` (path to `llama-server`), `env` (notably `LD_LIBRARY_PATH` for CUDA libs), `common_args` (flags prepended to every model invocation), `workdir`, `nvidia_smi`, `ctx_checkpoints` (global default for `--ctx-checkpoints`), `cache_ram` (global default for `--cache-ram`, in MiB).
-- `models`: list of `ModelConfig`. Lookup by `id` or `name` (`FindModel` matches `id` exactly, `name` case-insensitively). Each builds its llama-server args via `ModelConfig.BuildArgs`. Supports `mmproj` (multimodal), `tensor_split`, `ctx_checkpoints`, `cache_ram`, and freeform `extra_args`. A flag set in a model's `extra_args` replaces the same flag (and its values) from `backend.common_args` rather than being passed twice (`dropOverriddenArgs`; the VRAM-cache snapshot still records the two lists separately). Optional per-model override fields (`binary`, `args`, `health_path`, `env`) allow running non-llama-server backends — see [Per-model runtime override](#per-model-runtime-override). Both model lists (`/v1/models`, `/models`) emit `input_modalities` via `ModelConfig.InputModalities()`: `["text","image"]` when `mmproj` is set, else `["text"]`; the optional `vision` bool overrides this (needed for raw-`args` models, whose projector llama-switch can't see). Clients such as sai-portal sync vision capability from it.
+- `models`: list of `ModelConfig`. Lookup by `id` or `name` (`FindModel` matches `id` exactly, `name` case-insensitively). Each builds its command line via `ModelConfig.BuildArgs`, which uses raw `args` or asks the model's engine. Supports `mmproj` (multimodal), `tensor_split`, `ctx_checkpoints`, `cache_ram`, and freeform `extra_args`. A flag set in a model's `extra_args` replaces the same flag (and its values) from `backend.common_args` rather than being passed twice (`dropOverriddenArgs`; the VRAM-cache snapshot still records the two lists separately). Optional per-model override fields (`engine`, `binary`, `args`, `health_path`, `env`) allow running non-llama-server backends — see [Per-model runtime override](#per-model-runtime-override). Both model lists (`/v1/models`, `/models`) emit `input_modalities` via `ModelConfig.InputModalities()`: `["text","image"]` when `mmproj` is set, else `["text"]`; the optional `vision` bool overrides this (needed for raw-`args` models, whose projector llama-switch can't see). Clients such as sai-portal sync vision capability from it.
 - Path expansion: `~`, `~/...`, and `$VAR` are expanded in config values (`expand()`), including colon-separated `LD_LIBRARY_PATH`-style lists.
 
 **Defaults applied when fields are zero/empty:** `backend_port_start=8201`, `backend_port_end=8299`, `max_models=2`, `idle_timeout_minutes=60`, `health_timeout_seconds=180`, `sweep_interval_seconds=15`, `queue_max_depth=64`, `queue_timeout_seconds=600`, `profile_drain_seconds=60`, `shutdown_drain_seconds=120`, `nvidia_smi="nvidia-smi"`. Validation rejects `server.port` overlapping the backend port range.
@@ -336,14 +362,15 @@ journalctl --user -u llama-switch -f
 - **Locking:** `BackendManager.mu` guards the `backends` map and port allocator interactions during lifecycle. Methods suffixed `Locked` require the caller to hold the lock (e.g. `startBackendLocked`, `stopLocked`, `ensureCapacityLocked`, `evictLRULocked`). Preserve the double-checked-locking pattern in `EnsureLoaded` (RLock fast path → Lock slow path).
 - **Process output** from each backend is piped through `logPipe` and printed to stdout with a `[model-id]` prefix — keep this; it's how service logs are read.
 - **Unload reasons are logged.** Every unload goes through `stopLocked(id, b, reason)`, which logs `[model-id] unloading: <reason>` (idle timeout, LRU eviction for `max_models` or VRAM with the model being admitted and free VRAM per GPU, `/models/unload` with the client address, profiling, health-check failure, shutdown). `evictLRULocked` and `StopModel` take a reason too; pass a specific one when adding a new unload path.
-- **Streaming detection** in `forward()` keys off the backend response's `Content-Type`: SSE responses (`text/event-stream`) are forwarded event-by-event via `streamSSE` (flush after each `\n\n`-delimited event); all other responses use a plain `io.Copy`. `streamSSE` takes an optional `*progressRewriter` (nil = byte-for-byte passthrough).
+- **Streaming detection** in `forward()` keys off the backend response's `Content-Type`: SSE responses (`text/event-stream`) are forwarded event-by-event via `streamSSE` (flush after each `\n\n`-delimited event); all other responses use a plain `io.Copy`. `streamSSE` takes an optional `StreamRewriter` from the engine (nil = byte-for-byte passthrough).
 - **Errors during backend start** (port alloc fail, binary missing, health timeout) must release the port and clean up — mirror the cleanup in `startBackendLocked`.
 - **Config is authoritative.** `config/config.yaml` reflects a real deployment with specific GGUF paths, GPU topology, and a bind address. Treat it as live configuration, not an example template.
-- **Tests exist** in `src/` (per-model runtime override in `llama_switch_test.go`, Chandra OCR handler in `chandra_handler_test.go`, plus `http_proxy_test.go`, `inflight_test.go`, `findmodel_vram_test.go`). Run `go test ./...` to execute all tests; use `-short` to skip integration tests.
+- **Tests exist** in `src/` (per-model runtime override in `llama_switch_test.go`, engines in `engine_test.go`, Chandra OCR handler in `chandra_handler_test.go`, plus `http_proxy_test.go`, `inflight_test.go`, `findmodel_vram_test.go`). Run `go test ./...` to execute all tests; use `-short` to skip integration tests.
 
 ## Common tasks for agents
 
 - **Add a new model:** add an entry under `models:` in `config/config.yaml`; run `./bin/llama-switch profile` so admission control has VRAM estimates. Set `cache_ram: 0` on models with no prefix reuse (OCR, one-shot) to avoid wasting system RAM on the host-memory prompt cache.
+- **Add support for a new server program:** see [Engines](#engines). For a one-off, the next item is enough.
 - **Add a non-llama-server model:** set `binary`, `args` (with `{port}`), and optionally `health_path`/`env` on the model config. The rest of llama-switch handles it automatically.
 - **Add a new HTTP endpoint:** add a path branch in `ProxyServer.handle` (`src/proxy.go`) and a `handleXxx` method. Management/model-list endpoints return JSON; proxying goes through `handleProxy` → `forward`.
 - **Add a model handler:** implement the `ModelHandler` interface in a new `*_handler.go` file under `src/`, register it in `NewModelHandler()` (currently in `src/chandra_handler.go`). The handler intercepts responses in `forwardWithHandler`.
@@ -358,7 +385,7 @@ journalctl --user -u llama-switch -f
 - `ReadTimeout`/`WriteTimeout` on the proxy server are intentionally `0` to allow long-lived streaming requests — do not set finite timeouts without accounting for streaming.
 - The VRAM headroom constant is `1024` MB (1 GB) in `ensureCapacityLocked` (`src/backend.go`). It is applied **only to the primary GPU** (CUDA0 / index 0) to account for OS/display-server overhead; secondary GPUs have no display output and thus no headroom. Adjust there if changing the safety margin.
 - Per-GPU admission control (`vramFitsPerGPU` in `src/vram.go`) checks each GPU the model targets individually. If per-GPU profile data is unavailable (legacy cache entries without `gpu_vram`), it falls back to the aggregate VRAM check. Keep this fallback intact.
-- VRAM measurements are validated during profiling (`validateVRAMMeasurement` in `src/vram.go`): rejected if below 256 MB or below the model's `.gguf` file size. Both the `profile` command and auto-profiling during `serve` enforce this. Rejected measurements are not cached.
+- VRAM measurements are validated during profiling (`validateVRAMMeasurement` in `src/vram.go`): rejected if below 256 MB or below the engine's minimum (`Engine.MinVRAMMB`: the model file size, where known). Both the `profile` command and auto-profiling during `serve` enforce this. Rejected measurements are not cached.
 - `waitHealth` polls every 2 s; large models may take close to `health_timeout_seconds` (default 180 s) to become ready. The proxy returns `503` with `Retry-After: 30` if a model fails to load.
 - `nvidia-smi` is required for VRAM-aware scheduling; if it is unavailable, `ensureCapacityLocked` falls through optimistically (loads without VRAM checks) — keep this fallback intact.
 - `config/config.yaml` contains absolute paths specific to the deployment machine; don't generalize them.

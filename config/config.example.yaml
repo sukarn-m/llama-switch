@@ -61,7 +61,7 @@ backend:
   cache_ram: 1024  # host-memory prompt cache limit in MiB (0 = disable)
 
   # API key the backends require. The proxy passes it to llama-server via
-  # LLAMA_API_KEY and sends it on every request, so no other local
+  # LLAMA_API_KEY (models on the generic engine get no key) and sends it on every request, so no other local
   # process can drive a backend directly and bypass the proxy's routing
   # and VRAM admission control. Leave empty to disable.
   api_key: ""
@@ -72,6 +72,7 @@ models:
     path: "~/models/example-model.gguf"
     mmproj: "~/models/mmproj-F32.gguf"   # also makes /v1/models advertise image input
     # vision: true   # override image-input detection (e.g. for raw `args` models)
+    # engine: llama-server   # default; "generic" (default with raw `args`) runs any HTTP server
     context_size: 0   # 0 = let llama-server use the model's default context
     parallel: 2
     devices: ["CUDA0", "CUDA1"]

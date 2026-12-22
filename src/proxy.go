@@ -411,9 +411,11 @@ func (ps *ProxyServer) forward(w http.ResponseWriter, r *http.Request, bodyBytes
 		target += "?" + r.URL.RawQuery
 	}
 
-	// Streamed chat requests get llama-server's prompt progress, turned into
-	// an early opening chunk plus SSE comments (see promptprogress.go).
-	bodyBytes, progress := ps.preparePromptProgress(r.URL.Path, backend, bodyBytes)
+	// Let the model's engine adapt the request and its response stream.
+	var rewriter StreamRewriter
+	if mc := ps.cfg.FindModel(backend.ID); mc != nil {
+		bodyBytes, rewriter = mc.engine().PrepareRequest(&ps.cfg.Server, mc, r.URL.Path, bodyBytes)
+	}
 
 	proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, target, bytes.NewReader(bodyBytes))
 	if err != nil {
@@ -435,7 +437,7 @@ func (ps *ProxyServer) forward(w http.ResponseWriter, r *http.Request, bodyBytes
 
 	// Authenticate to the backend with the backend's own API key. The
 	// client's Authorization header is dropped: it is the proxy's
-	// credential, and llama-server would otherwise reject it as an
+	// credential, and the backend would otherwise reject it as an
 	// invalid backend key.
 	ps.prepareBackendRequest(proxyReq, backend)
 
@@ -482,7 +484,7 @@ func (ps *ProxyServer) forward(w http.ResponseWriter, r *http.Request, bodyBytes
 	// (JSON bodies, downloads) use a plain 32 KB copy.
 	flusher, _ := w.(http.Flusher)
 	if flusher != nil && strings.Contains(resp.Header.Get("Content-Type"), "text/event-stream") {
-		streamSSE(w, resp.Body, flusher, progress)
+		streamSSE(w, resp.Body, flusher, rewriter)
 		return
 	}
 	io.Copy(w, resp.Body) // client disconnect aborts via write error
@@ -491,14 +493,14 @@ func (ps *ProxyServer) forward(w http.ResponseWriter, r *http.Request, bodyBytes
 // streamSSE copies an SSE stream from src to w line by line, flushing
 // after every blank line (end of an SSE event). Trailing partial data is
 // flushed when the stream ends. Returns on client write error. A non-nil
-// progress rewriter replaces llama-server's prompt-progress chunks (see
-// promptprogress.go); nil passes every line through unchanged.
-func streamSSE(w http.ResponseWriter, src io.Reader, flusher http.Flusher, progress *progressRewriter) {
+// rewriter is applied to every complete line; nil passes the stream
+// through unchanged.
+func streamSSE(w http.ResponseWriter, src io.Reader, flusher http.Flusher, rewriter StreamRewriter) {
 	br := bufio.NewReaderSize(src, 4096)
 	for {
 		chunk, err := br.ReadString('\n')
-		if progress != nil && err == nil {
-			chunk = progress.rewrite(chunk)
+		if rewriter != nil && err == nil {
+			chunk = rewriter.rewrite(chunk)
 		}
 		if chunk != "" {
 			if _, werr := io.WriteString(w, chunk); werr != nil {

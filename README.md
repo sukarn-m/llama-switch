@@ -28,6 +28,7 @@ Key behaviours:
 - **LRU eviction** — when a new model won't fit, the least-recently-used one is unloaded
 - **Idle timeout** — models unload automatically after 60 minutes (configurable) with no requests
 - **Per-GPU VRAM admission control** — profiling captures per-GPU VRAM usage; admission checks each GPU individually (see [VRAM & scheduling](#vram--scheduling))
+- **Pluggable engines** — server-specific behaviour sits behind one interface; `llama-server` and `generic` (any HTTP server) are built in (see [Engines](#engines))
 - **Per-model runtime override** — models can use custom binaries (vLLM, Python servers) with their own args, env, and health endpoints (see [Per-model runtime override](#per-model-runtime-override))
 - **Model handlers** — pluggable response post-processing for models that need it (e.g. Chandra 2 OCR: HTML-to-markdown conversion, Devanagari conjunct fixes) (see [Model handlers](#model-handlers))
 - **Stdout prefixing** — each backend's log output is prefixed with `[model-id]`
@@ -215,6 +216,10 @@ If `llama-switch serve` is already running, the `profile` command automatically 
 
 The service drains active requests (up to `profile_drain_seconds`, default 60s), evicts all backends, profiles each model one at a time, and streams progress via SSE. New requests during profiling get `503` with `Retry-After: 60`.
 
+## Engines
+
+An engine is the kind of server a model runs on. `llama-server` is the default; a model with raw `args` uses `generic`, which runs any HTTP server without assuming anything about it. Set `engine:` on a model to choose explicitly. New engines implement the `Engine` interface in `src/engine.go`; see [AGENTS.md](AGENTS.md#engines) for how to add one.
+
 ## Per-model runtime override
 
 Models can use a different binary than `backend.binary`, with their own arguments, environment, and health endpoint. This allows running non-llama-server backends (vLLM, Python servers, etc.) alongside regular GGUF models, managed through the same VRAM management, LRU eviction, and idle sweeping infrastructure.
@@ -223,6 +228,7 @@ Optional `ModelConfig` fields:
 
 | Field | YAML | Purpose | Default |
 |-------|------|---------|---------|
+| `Engine` | `engine` | Kind of server (`llama-server` or `generic`) | `generic` if `args` is set, else `llama-server` |
 | `Binary` | `binary` | Per-model binary path | `backend.binary` |
 | `Args` | `args` | Raw args with `{port}` placeholder, bypasses llama-server flags | `BuildArgs()` output |
 | `HealthPath` | `health_path` | Custom health check endpoint | `/health` |
@@ -281,7 +287,9 @@ Clients send a standard chat completions request with an `image_url` and receive
 | Path | Purpose |
 |---|---|
 | `src/main.go` | CLI entry point (`serve`, `profile`, `models`, `status`) |
-| `src/config.go` | Config types, YAML loading, path expansion, argument building, per-model binary/env resolution |
+| `src/config.go` | Config types, YAML loading, path expansion, per-model binary/args/env resolution |
+| `src/engine.go` | `Engine` interface, registry, generic engine |
+| `src/engine_llama.go` | llama-server engine: flags, API key, prompt progress |
 | `src/backend.go` | Backend process lifecycle, port allocation, health checks, LRU eviction, idle sweeper |
 | `src/proxy.go` | HTTP proxy server, model routing, streaming support, load/unload endpoints, model handler hook |
 | `src/chandra_handler.go` | Model handler for Chandra 2 OCR (HTML→markdown, Devanagari fixes, thinking stripping) |

@@ -32,8 +32,9 @@ import (
 //     values are llama-server's own, printed as-is.
 //
 // A client that sends return_progress itself gets llama-server's chunks
-// unchanged. Models with raw `args` (possibly not llama-server) and the
-// server.stream_prompt_progress: false setting turn the feature off.
+// unchanged. Only the llama-server engine does this (models with raw `args`
+// are on the generic engine unless they set `engine: llama-server`), and
+// server.stream_prompt_progress: false turns it off.
 
 // promptProgressPaths are the forwarded paths whose streamed responses are
 // chat completion chunks llama-server can report prompt progress on.
@@ -49,15 +50,10 @@ func (s *ServerConfig) streamPromptProgress() bool {
 }
 
 // preparePromptProgress returns the body to forward and, when the
-// keepalive applies to this request, the rewriter streamSSE runs the
-// response through. A nil rewriter means the request and its response
-// pass through unchanged.
-func (ps *ProxyServer) preparePromptProgress(path string, backend *Backend, body []byte) ([]byte, *progressRewriter) {
-	if !promptProgressPaths[path] || !ps.cfg.Server.streamPromptProgress() {
-		return body, nil
-	}
-	mc := ps.cfg.FindModel(backend.ID)
-	if mc == nil || len(mc.Args) > 0 {
+// keepalive applies to this request, the rewriter for the response stream.
+// A nil rewriter means the request and its response pass through unchanged.
+func preparePromptProgress(s *ServerConfig, path string, body []byte) ([]byte, StreamRewriter) {
+	if !promptProgressPaths[path] || !s.streamPromptProgress() {
 		return body, nil
 	}
 	out, ok := injectReturnProgress(body)

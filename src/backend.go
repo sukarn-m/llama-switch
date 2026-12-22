@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-// Backend represents a single running llama-server process for one model.
+// Backend represents a single running backend server process for one model.
 type Backend struct {
 	ID        string // canonical model config ID
 	Port      int
@@ -787,7 +787,7 @@ func (bm *BackendManager) evictLRULocked(reason string) error {
 	return nil
 }
 
-// startBackendLocked spawns a new llama-server process for the model.
+// startBackendLocked spawns a new backend process for the model.
 // Health-check polling and auto-profiling are done without holding the
 // lock so that requests for other models are not blocked. The backend is
 // added to the map only after health check passes.
@@ -811,22 +811,21 @@ func (bm *BackendManager) startBackendLocked(mc *ModelConfig) (*Backend, error) 
 	// loopback port directly, bypassing the proxy's model routing and
 	// VRAM admission control.
 	//
-	// The key is passed via the LLAMA_API_KEY environment variable rather
-	// than --api-key on the command line: argv is world-readable through
-	// ps, while a process environment is readable only by its owner.
-	// Custom-binary models are left alone — they may not support the flag.
+	// The engine names the environment variable its server reads the key
+	// from; servers without one are started unauthenticated.
+	keyEnv := mc.engine().APIKeyEnv(mc)
 	backendKey := ""
-	if mc.runsLlamaServer() {
+	if keyEnv != "" {
 		backendKey = bm.backendKey
 	}
 
 	cmd := exec.Command(binPath, args...)
 	cmd.Env = mc.BuildModelEnv(&bm.cfg.Backend)
-	if mc.runsLlamaServer() {
+	if keyEnv != "" {
 		// Always set the variable explicitly, even when empty: an
-		// inherited LLAMA_API_KEY would otherwise give the backend a key
-		// the proxy does not know, and every request would be rejected.
-		cmd.Env = setEnv(cmd.Env, "LLAMA_API_KEY", backendKey)
+		// inherited value would otherwise give the backend a key the
+		// proxy does not know, and every request would be rejected.
+		cmd.Env = setEnv(cmd.Env, keyEnv, backendKey)
 	}
 
 	if wd := expand(bm.cfg.Backend.Workdir); wd != "" {
