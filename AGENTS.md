@@ -27,6 +27,7 @@ The repo is split into `src/`, `config/` and `bin/`, plus a `tools/ctxtest/` tes
 | `src/proxy.go` | `ProxyServer` — the client-facing HTTP server. Routing, model extraction from request body, streaming/non-streaming forwarding, hop-by-hop header stripping. Also contains the model handler hook (`forwardWithHandler`) and `forceNonStream` helper for models that need response post-processing. |
 | `src/chandra_handler.go` | **Model handler module** for Chandra 2 OCR. Implements the `ModelHandler` interface: intercepts backend responses, extracts HTML from `content`/`reasoning_content`, converts to markdown, fixes Devanagari conjunct errors, strips chain-of-thought. Self-contained — can be removed cleanly (see [Model handlers](#model-handlers)). |
 | `src/vram.go` | `nvidia-smi` VRAM querying, `VRAMCache` JSON sidecar load/save, per-GPU VRAM estimation and admission control (`vramFitsPerGPU`, `vramEstimatePerGPU`, `computePerGPUDelta`, `deviceNameToIndex`, `modelFileSizeMB`, `validateVRAMMeasurement`). |
+| `src/jsonscan.go` | `scanRequest`: one fast pass over a request body for `model`, `stream` and `return_progress`; falls back to `encoding/json` on any doubt. Fuzzed against it by `FuzzScanRequest`. |
 | `src/logger.go` | `CondLogger` — thin `Printf` wrapper over stdout. |
 | `src/*_test.go` | Unit and integration tests (kept alongside source in `package main`; 4 of 5 reference unexported symbols, so they cannot move to a separate dir without exporting those symbols). Run with `go test ./...`. |
 | `config/config.yaml` | **Runtime config (gitignored).** The actual models, paths, GPU topology, and server settings for this deployment. Edit carefully; it is the single source of truth. |
@@ -136,6 +137,18 @@ llama-server sends nothing on a streamed request while it processes the prompt, 
 - Only the `llama-server` engine does this, so models with raw `args` are skipped unless they set `engine: llama-server`. `server.stream_prompt_progress: false` turns the feature off.
 - Trade-off: once the opening chunk is out, a client can no longer treat the backend as silent, so a backend that hangs mid-prompt is caught only by the client's overall timeout, not by a first-event gate.
 - Non-streamed requests are unchanged: headers still arrive only when the response is complete.
+
+## Model switch timing
+
+A switch takes about a minute, nearly all of it llama-server reading the model file from the SATA SSD (about 530 MB/s at best). llama-switch itself uses a few seconds of CPU per hour, so what it can affect is time spent waiting around the load:
+
+- **Never start a load that cannot fit.** An out-of-memory load reads the whole file before it fails, then has to be repeated. `estimateVRAM` (`src/vram.go`) therefore still uses a VRAM measurement that is stale only because the config changed, and assumes at least `Engine.MinVRAMMB` for a model never measured. It returns 0 (admit without a check) only when nothing at all is known.
+- **`stopLocked` releases `bm.mu` while the process exits** (2-4 s for a large model), so other models keep serving. The backend leaves the map first, and `bm.stopping` counts processes still exiting; `ensureCapacityLocked` admits nothing while it is above 0. Any caller of `stopLocked`, `evictLRULocked` or `ensureCapacityLocked` must assume the state guarded by `bm.mu` changed during the call.
+- **No fixed sleeps.** After an eviction, `waitVRAMReleaseLocked` polls until the model fits or VRAM use has dropped and settled (1 s at most). `waitHealth` polls every 200 ms and notices a process exit at once.
+- **Auto-profiling runs after the first request is let through** (`autoProfile`), against a baseline read before the process was spawned, and only if no other model was loaded, loading or unloading.
+- **Do not prefetch the next model's file.** Reading it into the page cache was tried on 2026-12-24, both throughout the load and only while the old model exits. It raised llama-switch's share of a switch from about 3 s to 6.7 s: it slows the old process's exit, and the new one's start if it runs on.
+
+Each load logs `[model-id] ready in N.Ns` (process start to healthy). `go test ./src -run '^$' -bench .` measures the request path.
 
 ## Engine: the llama-server binary
 
@@ -386,7 +399,7 @@ journalctl --user -u llama-switch -f
 - The VRAM headroom constant is `1024` MB (1 GB) in `ensureCapacityLocked` (`src/backend.go`). It is applied **only to the primary GPU** (CUDA0 / index 0) to account for OS/display-server overhead; secondary GPUs have no display output and thus no headroom. Adjust there if changing the safety margin.
 - Per-GPU admission control (`vramFitsPerGPU` in `src/vram.go`) checks each GPU the model targets individually. If per-GPU profile data is unavailable (legacy cache entries without `gpu_vram`), it falls back to the aggregate VRAM check. Keep this fallback intact.
 - VRAM measurements are validated during profiling (`validateVRAMMeasurement` in `src/vram.go`): rejected if below 256 MB or below the engine's minimum (`Engine.MinVRAMMB`: the model file size, where known). Both the `profile` command and auto-profiling during `serve` enforce this. Rejected measurements are not cached.
-- `waitHealth` polls every 2 s; large models may take close to `health_timeout_seconds` (default 180 s) to become ready. The proxy returns `503` with `Retry-After: 30` if a model fails to load.
+- `waitHealth` polls every 200 ms; large models may take close to `health_timeout_seconds` (default 180 s) to become ready. The proxy returns `503` with `Retry-After: 30` if a model fails to load.
 - `nvidia-smi` is required for VRAM-aware scheduling; if it is unavailable, `ensureCapacityLocked` falls through optimistically (loads without VRAM checks) — keep this fallback intact.
 - `config/config.yaml` contains absolute paths specific to the deployment machine; don't generalize them.
 - In-flight request tracking: each `Backend` has an atomic `inFlight` counter, incremented in `handleProxy` before forwarding and decremented via `defer`. Eviction (`evictLRULocked`), idle sweeping (`sweepIdle`), and explicit unload (`StopModel`) all skip backends with `InFlight() > 0` to avoid killing active requests.

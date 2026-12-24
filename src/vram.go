@@ -70,6 +70,25 @@ func queryVRAM(smiPath string) (*VRAMStats, error) {
 	return stats, nil
 }
 
+// withPending returns the stats with pending[i] MB more in use on GPU i, for
+// VRAM that is spoken for but not visible to nvidia-smi yet.
+func (s *VRAMStats) withPending(pending []int) *VRAMStats {
+	if len(pending) == 0 {
+		return s
+	}
+	adj := &VRAMStats{Total: s.Total, GPUs: make([]GPUInfo, len(s.GPUs))}
+	for i, g := range s.GPUs {
+		used := g.Used
+		if i < len(pending) {
+			used = min(used+pending[i], g.Total)
+		}
+		adj.GPUs[i] = GPUInfo{Total: g.Total, Used: used, Free: g.Total - used}
+		adj.Used += used
+		adj.Free += g.Total - used
+	}
+	return adj
+}
+
 // ── VRAM cache (JSON sidecar) ────────────────
 
 // ModelConfigSnapshot captures the subset of ModelConfig fields that
@@ -138,30 +157,48 @@ func SaveVRAMCache(path string, cache VRAMCache) error {
 	return os.WriteFile(path, data, 0644)
 }
 
-// vramEstimate returns the estimated total VRAM (MB) for a model from the
-// profiled cache. Returns 0 if the model hasn't been profiled or the
-// cached entry is stale (config snapshot doesn't match current config).
-func vramEstimate(cache VRAMCache, mc *ModelConfig, commonArgs []string) int {
+// estimateVRAM returns the best available figure for a model's VRAM use: the
+// total (MB) and the share per GPU, indexed by nvidia-smi GPU index. perGPU is
+// nil when only a total is known, and total is 0 when nothing is.
+//
+// A measurement taken with another config is still used if it is of the same
+// model file. It may be somewhat off, but the alternative is to know nothing,
+// and an unknown model is admitted without a check: it then reads its whole
+// file from disk, fails to allocate next to the model already loaded, and has
+// to start again (observed 2026-12-24 after a common_args edit made every
+// entry stale: 47 s lost on inkling-2-mini, 110 s on qwen4-35b). The figure is
+// replaced the next time the model loads with nothing else running.
+//
+// A model never measured is assumed to need at least Engine.MinVRAMMB.
+func estimateVRAM(cache VRAMCache, mc *ModelConfig, commonArgs []string) (total int, perGPU []int) {
 	if entry, ok := cache[mc.ID]; ok && entry.Vram > 0 {
 		if entry.Config.Equal(mc.Snapshot(commonArgs)) {
-			return entry.Vram
+			return entry.Vram, entry.GPUVRAM
+		}
+		if mc.Path != "" && entry.Config.Path == mc.Path {
+			if sliceEqual(entry.Config.Devices, mc.Devices) && entry.Config.TensorSplit == mc.TensorSplit {
+				return entry.Vram, entry.GPUVRAM
+			}
+			return entry.Vram, nil // laid out differently: only the total carries over
 		}
 	}
-	return 0
+	return mc.engine().MinVRAMMB(mc), nil
 }
 
-// vramEstimatePerGPU returns the estimated per-GPU VRAM (MB) for a model.
-// The returned slice is indexed by nvidia-smi GPU index. Entries for GPUs
-// the model doesn't use are 0. Returns nil if the model hasn't been
-// profiled, the cache is stale, or the cache entry predates per-GPU
-// profiling (no GPUVRAM data).
+// vramEstimate returns the total part of estimateVRAM.
+func vramEstimate(cache VRAMCache, mc *ModelConfig, commonArgs []string) int {
+	total, _ := estimateVRAM(cache, mc, commonArgs)
+	return total
+}
+
+// vramEstimatePerGPU returns the per-GPU part of estimateVRAM, or nil if
+// there is none. Entries for GPUs the model doesn't use are 0.
 func vramEstimatePerGPU(cache VRAMCache, mc *ModelConfig, commonArgs []string) []int {
-	if entry, ok := cache[mc.ID]; ok && entry.Vram > 0 {
-		if entry.Config.Equal(mc.Snapshot(commonArgs)) && len(entry.GPUVRAM) > 0 {
-			return entry.GPUVRAM
-		}
+	_, perGPU := estimateVRAM(cache, mc, commonArgs)
+	if len(perGPU) == 0 {
+		return nil
 	}
-	return nil
+	return perGPU
 }
 
 // vramFitsPerGPU checks whether each GPU the model targets has enough

@@ -27,6 +27,7 @@ type Backend struct {
 	startedAt time.Time // when the backend passed its health check; see vramSettleWindow
 	inFlight  int64     // atomic; number of active proxied requests
 	apiKey    string    // backend API key, if the backend requires one
+	intOnce   sync.Once // guards the SIGINT sent by interrupt
 }
 
 // InFlightAdd increments the in-flight request counter.
@@ -47,6 +48,8 @@ type BackendManager struct {
 	backends        map[string]*Backend   // keyed by canonical model ID
 	loading         map[string]*sync.Cond // model ID -> condition variable for in-progress loads (includes requests still queued for capacity)
 	reserved        map[string]bool       // model IDs that have been admitted (or are mid-eviction on their own behalf) and WILL spawn; only these count toward MaxModels/pending VRAM
+	stopping        int                   // backends whose process has been told to exit but has not yet; their VRAM is still in use
+	starts          int                   // number of backend processes spawned so far; lets autoProfile detect a concurrent load
 	mu              sync.RWMutex
 	portAlloc       portAllocator
 	logger          *CondLogger
@@ -152,8 +155,31 @@ func (bm *BackendManager) Stop() {
 	}
 	// Wake capacity-queue waiters blocked on capCh.
 	bm.signalCapacityLocked()
+	bm.stopAllLocked("llama-switch shutting down")
+}
+
+// stopAllLocked stops every backend, all of them at once, and returns when
+// their processes and any that were already being unloaded are gone. Caller
+// must hold bm.mu, which is released while waiting.
+func (bm *BackendManager) stopAllLocked(reason string) {
+	// Empty the map before the lock is first released, so that no request
+	// is given a backend that has been told to exit.
+	all := make([]*Backend, 0, len(bm.backends))
 	for id, b := range bm.backends {
-		bm.stopLocked(id, b, "llama-switch shutting down")
+		all = append(all, b)
+		delete(bm.backends, id)
+	}
+	for _, b := range all {
+		b.interrupt()
+	}
+	for _, b := range all {
+		bm.stopLocked(b.ID, b, reason)
+	}
+	for bm.stopping > 0 { // stopLocked signals capCh after decrementing
+		ch := bm.capCh
+		bm.mu.Unlock()
+		<-ch
+		bm.mu.Lock()
 	}
 }
 
@@ -225,9 +251,7 @@ func (bm *BackendManager) WaitIdle(timeout time.Duration) error {
 // evictAllLocked stops all backends unconditionally. Caller must hold bm.mu.
 // Use only after WaitIdle confirms no active requests.
 func (bm *BackendManager) evictAllLocked() {
-	for id, b := range bm.backends {
-		bm.stopLocked(id, b, "evicting all backends")
-	}
+	bm.stopAllLocked("evicting all backends")
 }
 
 // ── Profiling ────────────────────────────────
@@ -306,10 +330,10 @@ func (bm *BackendManager) ProfileModels(force bool, progress ProfileProgress) ([
 			continue
 		}
 
-		cache[mc.ID] = CacheEntry{Vram: used, GPUVRAM: gpuVRAM, Config: snap}
-
-		// Write cache back under lock
+		// Write cache back under lock: after the first model, cache is
+		// bm.vramCache itself.
 		bm.mu.Lock()
+		cache[mc.ID] = CacheEntry{Vram: used, GPUVRAM: gpuVRAM, Config: snap}
 		bm.vramCache = cache
 		bm.mu.Unlock()
 		_ = SaveVRAMCache(bm.vramCacheP, cache)
@@ -507,6 +531,8 @@ func (bm *BackendManager) EnsureLoaded(modelID string) (*Backend, error) {
 			}
 		}
 
+		loadStart := time.Now()
+
 		// Retry loop: if the backend fails to start (e.g. CUDA OOM because
 		// VRAM estimates were stale or absent), evict an LRU backend
 		// and retry, up to len(backends) times.
@@ -526,16 +552,18 @@ func (bm *BackendManager) EnsureLoaded(modelID string) (*Backend, error) {
 			}
 			bm.logger.Printf("load %s failed (attempt %d): %v — evicting LRU to retry",
 				mc.ID, attempt+1, startErr)
+			before := -1
+			if stats, err := queryVRAM(bm.cfg.Backend.NvidiaSMI); err == nil {
+				before = stats.Used
+			}
 			if err := bm.evictLRULocked(fmt.Sprintf("making room to retry failed load of %s", mc.ID)); err != nil {
 				deleteLoading()
 				bm.mu.Unlock()
 				return nil, fmt.Errorf("%w (and no backends left to evict: %v)", startErr, err)
 			}
-			// Give GPU a moment to release VRAM after kill
-			bm.mu.Unlock()
-			time.Sleep(1 * time.Second)
-			bm.mu.Lock()
+			bm.waitVRAMReleaseLocked(before, nil)
 		}
+		bm.logger.Printf("%s ready in %.1fs", b.logPrefix, time.Since(loadStart).Seconds())
 
 		deleteLoading()
 		b.InFlightAdd() // protect against eviction until handleProxy's defer takes over
@@ -613,6 +641,13 @@ func (bm *BackendManager) ensureCapacityLocked(mc *ModelConfig) (err error) {
 		return n
 	}
 
+	// A backend that is still exiting holds its VRAM, and is in neither
+	// the backends map nor any estimate. Wait for it: stopLocked signals
+	// capacity once the process is gone.
+	if bm.stopping > 0 {
+		return fmt.Errorf("waiting for %d model(s) to finish unloading", bm.stopping)
+	}
+
 	// 1. Count limit: evict if loaded + reserved + this model would exceed MaxModels.
 	for len(bm.backends)+othersReserved()+1 > bm.cfg.Server.MaxModels {
 		bm.reserved[mc.ID] = true
@@ -634,34 +669,13 @@ func (bm *BackendManager) ensureCapacityLocked(mc *ModelConfig) (err error) {
 			// backends cross the settle window as time passes.
 			pendingPerGPU := bm.pendingVRAMPerGPU(mc.ID)
 
-			stats, qerr := queryVRAM(bm.cfg.Backend.NvidiaSMI)
+			raw, qerr := queryVRAM(bm.cfg.Backend.NvidiaSMI)
 			if qerr != nil {
 				break // can't query VRAM, proceed optimistically
 			}
 			// Adjust free VRAM by subtracting pending loads
-			if len(pendingPerGPU) > 0 {
-				adj := *stats
-				adj.GPUs = make([]GPUInfo, len(stats.GPUs))
-				for i, g := range stats.GPUs {
-					pending := 0
-					if i < len(pendingPerGPU) {
-						pending = pendingPerGPU[i]
-					}
-					used := g.Used + pending
-					if used > g.Total {
-						used = g.Total
-					}
-					adj.GPUs[i] = GPUInfo{Total: g.Total, Used: used, Free: g.Total - used}
-				}
-				adj.Used = 0
-				adj.Free = 0
-				for _, g := range adj.GPUs {
-					adj.Used += g.Used
-					adj.Free += g.Free
-				}
-				stats = &adj
-			}
-			headroom := 1024 // 1 GB safety margin (applied to primary GPU only)
+			stats := raw.withPending(pendingPerGPU)
+			const headroom = 1024 // 1 GB safety margin (applied to primary GPU only)
 			if vramFitsPerGPU(stats, mc, bm.vramCache, bm.cfg.Backend.CommonArgs, headroom) {
 				break
 			}
@@ -674,26 +688,70 @@ func (bm *BackendManager) ensureCapacityLocked(mc *ModelConfig) (err error) {
 				if n := othersReserved(); n > 0 {
 					return fmt.Errorf("waiting for %d loading model(s) to free VRAM", n)
 				}
+				if bm.stopping > 0 {
+					return fmt.Errorf("waiting for %d model(s) to finish unloading", bm.stopping)
+				}
 				break
 			}
-			// Reserve before evicting: the lock is released during the
-			// sleep below and a concurrent admission check must see that
-			// the VRAM we are freeing is spoken for.
+			// Reserve before evicting: the lock is released while the
+			// evicted backend exits, and a concurrent admission check
+			// must see that the VRAM we are freeing is spoken for.
 			bm.reserved[mc.ID] = true
 			reason := fmt.Sprintf("not enough VRAM for %s (needs ~%d MB; free %s)",
 				mc.ID, needed, formatFreePerGPU(stats))
 			if err := bm.evictLRULocked(reason); err != nil {
 				return err
 			}
-			// Give GPU a moment to actually release VRAM after kill
-			bm.mu.Unlock()
-			time.Sleep(1 * time.Second)
-			bm.mu.Lock()
+			bm.waitVRAMReleaseLocked(raw.Used, func(now *VRAMStats) bool {
+				return vramFitsPerGPU(now.withPending(bm.pendingVRAMPerGPU(mc.ID)), mc,
+					bm.vramCache, bm.cfg.Backend.CommonArgs, headroom)
+			})
 		}
 	}
 
 	bm.reserved[mc.ID] = true
 	return nil
+}
+
+// waitVRAMReleaseLocked gives the driver up to a second to return the VRAM
+// of a backend that has just exited. It normally has by the time the process
+// is reaped, so this returns as soon as enough reports true, or once usage
+// has dropped below before (the MB in use ahead of the eviction, -1 if
+// unknown) and stopped changing. enough may be nil.
+// Caller must hold bm.mu, which is released between checks; enough is called
+// with it held.
+func (bm *BackendManager) waitVRAMReleaseLocked(before int, enough func(*VRAMStats) bool) {
+	const (
+		interval    = 50 * time.Millisecond
+		stableAfter = 4 // consecutive identical readings
+	)
+	deadline := time.Now().Add(time.Second)
+	last, same := -1, 0
+	for time.Now().Before(deadline) {
+		bm.mu.Unlock()
+		stats, err := queryVRAM(bm.cfg.Backend.NvidiaSMI)
+		if err != nil {
+			time.Sleep(time.Until(deadline)) // blind: wait the full second
+			bm.mu.Lock()
+			return
+		}
+		bm.mu.Lock()
+		if enough != nil && enough(stats) {
+			return
+		}
+		if stats.Used >= before {
+			// Nothing released yet: a steady reading means nothing.
+		} else if stats.Used == last {
+			if same++; same >= stableAfter {
+				return
+			}
+		} else {
+			last, same = stats.Used, 1
+		}
+		bm.mu.Unlock()
+		time.Sleep(interval)
+		bm.mu.Lock()
+	}
 }
 
 // pendingVRAMPerGPU estimates the per-GPU VRAM (MB) that is spoken for but
@@ -849,6 +907,24 @@ func (bm *BackendManager) startBackendLocked(mc *ModelConfig) (*Backend, error) 
 	}
 	b.setLastRequest(time.Now())
 
+	// If this model's VRAM use has never been measured with this config,
+	// measure it around this load. That needs a baseline from before the
+	// process exists, and no other model coming or going meanwhile. One
+	// that is still loading is not in bm.backends but holds a reservation.
+	othersLoading := false
+	for id := range bm.reserved {
+		othersLoading = othersLoading || id != mc.ID
+	}
+	bm.starts++
+	profileSeq := bm.starts
+	var baseline *VRAMStats
+	snap := mc.Snapshot(bm.cfg.Backend.CommonArgs)
+	entry, wasCached := bm.vramCache[mc.ID]
+	if !bm.skipAutoProfile.Load() && len(bm.backends) == 0 && !othersLoading && bm.stopping == 0 &&
+		!(wasCached && entry.Config.Equal(snap)) {
+		baseline, _ = queryVRAM(bm.cfg.Backend.NvidiaSMI)
+	}
+
 	// Start the process
 	if err := cmd.Start(); err != nil {
 		bm.portAlloc.release(port)
@@ -889,6 +965,17 @@ func (bm *BackendManager) startBackendLocked(mc *ModelConfig) (*Backend, error) 
 
 	bm.mu.Lock()
 
+	if err == nil {
+		// Both may have happened since the last check: the reaper has then
+		// already run, and Stop has already emptied the map.
+		select {
+		case <-b.doneCh:
+			err = fmt.Errorf("process exited during startup")
+		case <-bm.shutdownCh:
+			err = fmt.Errorf("shutdown requested")
+		default:
+		}
+	}
 	if err != nil {
 		bm.stopLocked(mc.ID, b, fmt.Sprintf("health check failed: %v", err))
 		return nil, fmt.Errorf("health check failed for %s: %w", mc.ID, err)
@@ -898,86 +985,98 @@ func (bm *BackendManager) startBackendLocked(mc *ModelConfig) (*Backend, error) 
 	b.startedAt = time.Now()
 	bm.backends[mc.ID] = b
 
-	// --- Auto-profile: release lock during the 3s settle (CONC-2 fix) ---
-	// Only profile when this is the sole backend, so the delta isn't
-	// corrupted by a concurrent model load (BUG-R2-3 fix).
-	// Skip if a valid (non-stale) cache entry already exists.
-	// Skip during explicit profiling (skipAutoProfile flag).
-	snap := mc.Snapshot(bm.cfg.Backend.CommonArgs)
-	if !bm.skipAutoProfile.Load() {
-		if entry, ok := bm.vramCache[mc.ID]; !ok || !entry.Config.Equal(snap) {
-			if len(bm.backends) == 1 {
-				wasStale := ok
-				bm.mu.Unlock()
-
-				before, _ := queryVRAM(bm.cfg.Backend.NvidiaSMI)
-				time.Sleep(3 * time.Second)
-				after, err := queryVRAM(bm.cfg.Backend.NvidiaSMI)
-
-				var profiledVram int
-				var profiledGPUVRAM []int
-				var profiledValid bool
-				if err == nil && after.Used > 0 {
-					used := after.Used
-					if before != nil && before.Used > 0 {
-						delta := after.Used - before.Used
-						if delta > 0 {
-							used = delta
-						}
-					}
-					profiledGPUVRAM = computePerGPUDelta(before, after)
-					if verr := validateVRAMMeasurement(mc, used); verr != nil {
-						bm.logger.Printf("%s VRAM measurement rejected: %v (not caching)", b.logPrefix, verr)
-					} else {
-						profiledVram = used
-						profiledValid = true
-					}
-				}
-
-				bm.mu.Lock()
-
-				if profiledValid {
-					bm.vramCache[mc.ID] = CacheEntry{Vram: profiledVram, GPUVRAM: profiledGPUVRAM, Config: snap}
-					// Copy cache and save outside the lock (MINOR-5 fix)
-					cacheCopy := make(VRAMCache, len(bm.vramCache))
-					for k, v := range bm.vramCache {
-						cacheCopy[k] = v
-					}
-					bm.mu.Unlock()
-					if saveErr := SaveVRAMCache(bm.vramCacheP, cacheCopy); saveErr != nil {
-						bm.logger.Printf("%s VRAM profiled: %d MB (auto) — cache save failed: %v", b.logPrefix, profiledVram, saveErr)
-					} else if wasStale {
-						bm.logger.Printf("%s VRAM re-profiled (config changed): %d MB (auto)", b.logPrefix, profiledVram)
-					} else {
-						bm.logger.Printf("%s VRAM profiled: %d MB (auto)", b.logPrefix, profiledVram)
-					}
-					bm.mu.Lock()
-				}
-			}
-		}
+	if baseline != nil {
+		go bm.autoProfile(mc, b, snap, baseline, profileSeq, wasCached)
 	}
 
 	return b, nil
 }
 
+// autoProfile measures the VRAM of a backend that has just become healthy and
+// caches it. It runs beside the backend's first requests rather than before
+// them: llama-server allocates everything at load, so they do not disturb the
+// figure. baseline was read just before the process was spawned, when no other
+// backend was running; seq is bm.starts at that moment. The measurement is
+// dropped if any other backend was started or this one stopped meanwhile.
+func (bm *BackendManager) autoProfile(mc *ModelConfig, b *Backend, snap ModelConfigSnapshot, baseline *VRAMStats, seq int, wasStale bool) {
+	select {
+	case <-time.After(3 * time.Second): // let the buffers settle
+	case <-bm.shutdownCh:
+		return
+	case <-b.doneCh:
+		return
+	}
+	after, err := queryVRAM(bm.cfg.Backend.NvidiaSMI)
+	if err != nil {
+		return
+	}
+	used := after.Used - baseline.Used
+	if verr := validateVRAMMeasurement(mc, used); verr != nil {
+		bm.logger.Printf("%s VRAM measurement rejected: %v (not caching)", b.logPrefix, verr)
+		return
+	}
+
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+	if bm.starts != seq || bm.backends[mc.ID] != b {
+		return
+	}
+	bm.vramCache[mc.ID] = CacheEntry{Vram: used, GPUVRAM: computePerGPUDelta(baseline, after), Config: snap}
+	verb := "profiled"
+	if wasStale {
+		verb = "re-profiled (config changed)"
+	}
+	if err := SaveVRAMCache(bm.vramCacheP, bm.vramCache); err != nil {
+		bm.logger.Printf("%s VRAM %s: %d MB (auto) — cache save failed: %v", b.logPrefix, verb, used, err)
+		return
+	}
+	bm.logger.Printf("%s VRAM %s: %d MB (auto)", b.logPrefix, verb, used)
+}
+
+// interrupt asks the backend process to exit. Only the first call has an
+// effect: llama-server treats a second SIGINT as "terminate immediately".
+func (b *Backend) interrupt() {
+	b.intOnce.Do(func() {
+		if b.cmd != nil && b.cmd.Process != nil {
+			_ = b.cmd.Process.Signal(os.Interrupt)
+		}
+	})
+}
+
 // stopLocked kills a backend process and removes it from the map,
 // logging reason so the journal shows why each model was unloaded.
-// Caller must hold bm.mu.
+//
+// Caller must hold bm.mu. It is released while the process exits, which takes
+// several seconds for a large model, so that requests for other models go on
+// being served. The backend leaves the map first, so nothing can pick it up
+// meanwhile, and bm.stopping tells admission that its VRAM is still in use.
 func (bm *BackendManager) stopLocked(id string, b *Backend, reason string) {
 	if b == nil {
 		return
 	}
 	bm.logger.Printf("[%s] unloading: %s", id, reason)
+	if bm.backends[id] == b {
+		delete(bm.backends, id)
+	}
 	if b.cmd != nil && b.cmd.Process != nil {
-		_ = b.cmd.Process.Signal(os.Interrupt)
+		bm.stopping++
+		bm.mu.Unlock()
+		b.interrupt()
 		select {
 		case <-b.doneCh:
 		case <-time.After(5 * time.Second):
 			_ = b.cmd.Process.Kill()
+			// The VRAM is only free once the process is gone. Bounded,
+			// because a surviving grandchild can hold the output pipe open.
+			select {
+			case <-b.doneCh:
+			case <-time.After(2 * time.Second):
+			}
 		}
+		bm.mu.Lock()
+		bm.stopping--
 	}
 	bm.portAlloc.release(b.Port)
-	delete(bm.backends, id)
 	bm.signalCapacityLocked()
 }
 
@@ -1021,6 +1120,10 @@ func (bm *BackendManager) IsLoaded(id string) bool {
 
 // ── Health check ─────────────────────────────
 
+// healthPollInterval is how often a starting backend is checked. The first
+// request waits for this on top of the load itself, so it is kept short.
+const healthPollInterval = 200 * time.Millisecond
+
 // waitHealth polls the backend's health endpoint until it responds 200,
 // the timeout expires, or shutdownCh is closed. Does not require bm.mu.
 //
@@ -1055,11 +1158,12 @@ func (bm *BackendManager) waitHealth(doneCh, shutdownCh chan struct{}, port int,
 				return nil
 			}
 		}
-		// Sleep in small increments so shutdown is responsive
 		select {
+		case <-doneCh:
+			return fmt.Errorf("process exited during startup")
 		case <-shutdownCh:
 			return fmt.Errorf("shutdown requested")
-		case <-time.After(2 * time.Second):
+		case <-time.After(healthPollInterval):
 		}
 	}
 	return fmt.Errorf("timeout after %v", timeout)

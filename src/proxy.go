@@ -27,7 +27,8 @@ func NewProxyServer(cfg *Config, bm *BackendManager) *ProxyServer {
 		cfg: cfg,
 		bm:  bm,
 		client: &http.Client{
-			Timeout: 0, // no timeout — streaming and long inference
+			Timeout:   0, // no timeout — streaming and long inference
+			Transport: backendTransport(),
 		},
 	}
 	mux := http.NewServeMux()
@@ -39,6 +40,16 @@ func NewProxyServer(cfg *Config, bm *BackendManager) *ProxyServer {
 		ReadHeaderTimeout: 10 * time.Second, // prevents slowloris
 	}
 	return ps
+}
+
+// backendTransport is http.DefaultTransport for loopback use: it does not ask
+// for gzip on the client's behalf, which would only cost time and could change
+// the response the client sees.
+func backendTransport() *http.Transport {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	t.DisableCompression = true
+	return t
 }
 
 func (ps *ProxyServer) ListenAndServe() error {
@@ -341,7 +352,7 @@ func (ps *ProxyServer) handleProxy(w http.ResponseWriter, r *http.Request) {
 	var bodyBytes []byte
 	var err error
 	if r.Body != nil {
-		bodyBytes, err = io.ReadAll(r.Body)
+		bodyBytes, err = readAllSized(r.Body, r.ContentLength)
 		if err != nil {
 			var mbe *http.MaxBytesError
 			if errors.As(err, &mbe) {
@@ -598,7 +609,24 @@ func forceNonStream(body []byte) []byte {
 
 // ── Helpers ──────────────────────────────────
 
+// readAllSized is io.ReadAll with a buffer of the announced size, so that a
+// large body is not copied each time the buffer grows. size may be -1 or
+// wrong; it is only a hint, and trusted only up to 16 MB.
+func readAllSized(r io.Reader, size int64) ([]byte, error) {
+	var buf bytes.Buffer
+	if size > 0 {
+		// ReadFrom wants MinRead spare bytes to see EOF without growing.
+		buf.Grow(int(min(size, 16<<20)) + bytes.MinRead)
+	}
+	_, err := buf.ReadFrom(r)
+	return buf.Bytes(), err
+}
+
 func extractModel(body []byte) (string, error) {
+	if f, ok := scanRequest(body); ok && f.model != "" {
+		return f.model, nil
+	}
+	// Not plainly well-formed, or no model: let encoding/json decide.
 	var partial struct {
 		Model string `json:"model"`
 	}

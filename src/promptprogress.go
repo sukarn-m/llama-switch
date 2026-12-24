@@ -70,21 +70,21 @@ func preparePromptProgress(s *ServerConfig, path string, body []byte) ([]byte, S
 // after the opening brace so every other byte reaches llama-server as the
 // client sent it.
 func injectReturnProgress(body []byte) ([]byte, bool) {
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(body, &top); err != nil {
+	f, ok := scanRequest(body)
+	if !ok {
+		var top map[string]json.RawMessage
+		if err := json.Unmarshal(body, &top); err != nil || top == nil {
+			return body, false
+		}
+		f.streamTrue = string(bytes.TrimSpace(top["stream"])) == "true"
+		_, f.hasReturnProgress = top["return_progress"]
+		f.open = bytes.IndexByte(body, '{') // the first non-space byte, since the body is a JSON object
+	}
+	if !f.streamTrue || f.hasReturnProgress {
 		return body, false
 	}
-	if string(bytes.TrimSpace(top["stream"])) != "true" {
-		return body, false
-	}
-	if _, set := top["return_progress"]; set {
-		return body, false
-	}
-	open := bytes.IndexByte(body, '{') // the first non-space byte, since the body is a JSON object
-	member := `"return_progress":true`
-	if len(top) > 0 {
-		member += ","
-	}
+	open := f.open
+	member := `"return_progress":true,` // stream is set, so another member follows
 	out := make([]byte, 0, len(body)+len(member))
 	out = append(out, body[:open+1]...)
 	out = append(out, member...)
