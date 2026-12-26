@@ -192,7 +192,7 @@ llama-switch profiles VRAM usage by loading each model, measuring the delta via 
 
 **Per-GPU admission control.** Profiling captures VRAM usage per GPU (not just aggregate). The cache file has a `gpu_vram` field — an array of MB values indexed by `nvidia-smi` GPU index. When deciding whether a model fits, `ensureCapacityLocked` checks each GPU the model targets individually: every GPU must have enough free VRAM for the model's profiled share on that GPU.
 
-**Headroom.** A 1024 MB (1 GB) safety margin is applied to the **primary GPU only** (CUDA0 / index 0) to account for OS and display-server VRAM overhead. Secondary GPUs have no display output, so no headroom is added for them.
+**Headroom.** `backend.vram_headroom` lists the free VRAM (MB) to keep on each GPU, by `nvidia-smi` index, for the display server and other programs. The default is `[1024]`: 1 GB on GPU 0 and nothing on the others. If the display is on another card, set it there, e.g. `[256, 600]`.
 
 **Validation.** Profiled VRAM measurements are validated before caching. A measurement is rejected if it is below 256 MB or below the model's `.gguf` file size — both indicate a corrupted or incomplete measurement. This applies to both the `profile` command and auto-profiling during `serve`.
 

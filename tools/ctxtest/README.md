@@ -72,7 +72,7 @@ To test a new model: add it to `config.yaml` and `suite.yaml`, run
 cd tools/ctxtest
 ./launch.py qwen-27b                                    # baseline, as in production
 ./bench.py 3
-./needle.py 250000 '' --image                           # must keep >= 600 MiB free on GPU0
+./needle.py 250000 '' --image                           # must keep >= 600 MiB free on the display card (GPU1)
 
 # Same layout with another GGUF and its built-in MTP head instead of DFlash:
 ./launch.py qwen-27b --name candidate --drop spec-draft-model,spec-draft-device -- \

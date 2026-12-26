@@ -202,13 +202,12 @@ func vramEstimatePerGPU(cache VRAMCache, mc *ModelConfig, commonArgs []string) [
 }
 
 // vramFitsPerGPU checks whether each GPU the model targets has enough
-// free VRAM for its profiled share. The headroom accounts for
-// OS/display-server/other-app VRAM usage and is applied only to the
-// primary GPU (CUDA0); secondary GPUs have no display output and thus
-// no such overhead. The profiled measurement already includes KV cache
+// free VRAM for its profiled share. headroom is
+// backend.vram_headroom: MB to leave free per GPU index for the desktop
+// and other programs. The profiled measurement already includes KV cache
 // and compute buffers (it is taken after the model is healthy).
 // If per-GPU profile data is unavailable, falls back to the aggregate check.
-func vramFitsPerGPU(stats *VRAMStats, mc *ModelConfig, cache VRAMCache, commonArgs []string, headroom int) bool {
+func vramFitsPerGPU(stats *VRAMStats, mc *ModelConfig, cache VRAMCache, commonArgs []string, headroom []int) bool {
 	perGPU := vramEstimatePerGPU(cache, mc, commonArgs)
 	if perGPU == nil {
 		// No per-GPU data: fall back to aggregate check
@@ -216,7 +215,10 @@ func vramFitsPerGPU(stats *VRAMStats, mc *ModelConfig, cache VRAMCache, commonAr
 		if needed == 0 {
 			return true // unknown VRAM, proceed optimistically
 		}
-		return stats.Free >= needed+headroom
+		for _, h := range headroom {
+			needed += h
+		}
+		return stats.Free >= needed
 	}
 
 	// Map device names (CUDA0, CUDA1, ...) to nvidia-smi GPU indices.
@@ -233,11 +235,9 @@ func vramFitsPerGPU(stats *VRAMStats, mc *ModelConfig, cache VRAMCache, commonAr
 		if needed == 0 {
 			continue
 		}
-		// Headroom applies only to the primary GPU (index 0):
-		// secondary GPUs have no display output, so no OS overhead.
 		required := needed
-		if gpuIdx == 0 {
-			required += headroom
+		if gpuIdx < len(headroom) {
+			required += headroom[gpuIdx]
 		}
 		if stats.GPUs[gpuIdx].Free < required {
 			return false

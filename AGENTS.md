@@ -22,6 +22,7 @@ The repo is split into `src/`, `config/` and `bin/`, plus a `tools/ctxtest/` tes
 | `src/config.go` | YAML config types (`Config`, `ServerConfig`, `BackendConfig`, `ModelConfig`), loading, defaults, `~`/`$VAR` path expansion, env building; raw `args`, binary and health-path resolution. |
 | `src/engine.go` | `Engine` interface, engine registry and selection, `genericEngine` (see [Engines](#engines)). |
 | `src/engine_llama.go` | `llamaServerEngine`: everything specific to llama-server (flag building, path/API-key/VRAM rules, prompt progress). |
+| `src/engine_qengine.go` | `qengineEngine`: QEngine started through raw `args`; turns its first keep-alive comment into an opening chunk. |
 | `src/backend.go` | `Backend` (one backend server process) and `BackendManager` (lifecycle, port allocation, health checks, LRU eviction, idle sweeper). Core of the system. |
 | `src/promptprogress.go` | Prompt-progress keepalive: adds `return_progress` to streamed chat requests and rewrites llama-server's progress chunks (see [Prompt-progress keepalive](#prompt-progress-keepalive)). |
 | `src/proxy.go` | `ProxyServer` — the client-facing HTTP server. Routing, model extraction from request body, streaming/non-streaming forwarding, hop-by-hop header stripping. Also contains the model handler hook (`forwardWithHandler`) and `forceNonStream` helper for models that need response post-processing. |
@@ -58,7 +59,7 @@ Client ──HTTP──▶ ProxyServer (:8080)
                      ├─ already loaded? → reuse
                      ├─ else: ensureCapacityLocked
                      │    ├─ enforce MaxModels (evict LRU)
-                     │    └─ enforce per-GPU VRAM + 1GB headroom on GPU0 (evict LRU)
+                     │    └─ enforce per-GPU VRAM + backend.vram_headroom (evict LRU)
                      ├─ startBackendLocked: alloc port, spawn backend,
                      │    wait for health 200 (HealthTimeoutSeconds)
                      └─ return *Backend
@@ -82,6 +83,7 @@ An engine is the kind of server a model runs on. Everything specific to one serv
 |--------|---------------|-----------|
 | `llama-server` | default | Builds llama-server flags from the model fields and `backend.common_args`, passes the backend key in `LLAMA_API_KEY`, checks measured VRAM against the `.gguf` size, adds the prompt-progress keepalive |
 | `generic` | the model has raw `args` | Runs `args` as given; no backend API key, no request changes |
+| `qengine` | `engine: qengine` | [QEngine](https://github.com/bpx03/QEngine); needs `binary` and raw `args` (a `podman run` line, see [QEngine models](#qengine-models)). Like `generic`, plus the keepalive rewrite |
 
 A model's optional `engine` field overrides the choice. Two cases where that matters:
 
@@ -156,7 +158,7 @@ Each load logs `[model-id] ready in N.Ns` (process start to healthy). `go test .
 The backends run **Unsloth Studio's prebuilt llama.cpp**, not a locally built
 one: `~/.unsloth/llama.cpp/llama-server` (a symlink into
 `~/.unsloth/llama.cpp/build/bin/`). It is the `unslothai/llama.cpp` fork tag
-`b13171-mix-036ab38` (upstream base `b13171`, commit 368fbb730; updated by Unsloth Studio on 2026-12-21; `BUILD_INFO.txt` in that directory), built against the CUDA 13.3
+`b13656-mix-68a3149` (upstream base `b13656`, commit 29136d488; updated by Unsloth Studio on 2026-12-24; `BUILD_INFO.txt` in that directory), built against the CUDA 13.3
 toolkit.
 
 - **Runtime deps:** only `libcudart.so.13`, `libcublas.so.13` and
@@ -192,9 +194,46 @@ toolkit.
   over 4 GiB). The engine also runs a "fit" step at load; it does not
   change a user-set context or tensor split, but read its log lines if a
   load behaves unexpectedly (`-fit off` disables it).
+- **b13656 and built-in MTP (`draft-mtp`):** keep `output.weight` on the same
+  GPU as the MTP head. On different cards the engine copies the whole tensor
+  over PCIe for every drafted token (`davidau-27b`: 4.8 instead of 54 t/s).
+  b13171 did not. The sign is several GB/s of PCIe traffic while generating
+  (`nvidia-smi dmon -s ut`).
 - **The CLI is flag-compatible** with the ai-dock build it replaced (the
   `--help` output was byte identical at the time of the swap), so the flags in
   `config/config.yaml` carry over unchanged.
+
+## QEngine models
+
+`muse-glimmer-1.5-30b` and `qwen4-35b` run on QEngine 2.7.0 instead of
+llama.cpp (since 2026-12-26; the numbers are in the `config.yaml` comments). llama-switch starts
+the pinned container image with `podman run`. Image, weights and cache are
+outside the repo: `~/.local/share/qengine/` (never under `~/ai-files`, which
+Syncthing copies to other machines).
+
+- **Keepalive:** while it reads a prompt QEngine streams only `: keep-alive`
+  comments, which do not satisfy a client's first-event gate (see
+  [Prompt-progress keepalive](#prompt-progress-keepalive)). The `qengine`
+  engine turns the first one (after 10 s) into an opening chunk.
+  `server.stream_prompt_progress: false` turns this off too.
+- **`context_size` is the total of all slots**, as for llama-server: clients are
+  told `context_size / parallel`. QEngine itself serves 262144 per slot
+  (`--max-ctx` to change it) and gets its slot count from `QE_MAX_SEQS`; keep
+  `parallel` equal to that.
+- **No access control:** QEngine checks no API key. Its port is published on
+  loopback only; never publish it on another address.
+- **RTX 2060:** QEngine's code covers RTX 3000 and later, so only CUDA0 is used.
+  It needs the 3090 almost to itself: the desktop runs on the 2060
+  (`/etc/udev/rules.d/61-mutter-primary-gpu.rules`).
+- **System RAM:** Muse holds about 7 GB, Qwen4 about 10 GB (the experts that do
+  not fit on the 3090; `--memory` caps the container).
+- **Stopping:** llama-switch sends SIGINT and waits up to 20 s (`stopGrace` in
+  `src/backend.go`); QEngine takes 2-5.5 s. If a `podman run` client is killed,
+  its container keeps running and keeps the VRAM. `--replace` clears it at the
+  model's next start; by hand: `podman stop llama-switch-muse` (or `-qwen4`).
+- **Not available:** `/tokenize` and the other llama.cpp helper endpoints.
+- **Updating:** pull the new version, change the digest in `config.yaml`,
+  re-run the ctxtest set and `profile`.
 
 ## Secondary engine: `llama.cpp-cuda` and perplexity testing
 
@@ -313,7 +352,7 @@ Before adding or re-tuning a model, measure it with the harness in
   llama-server on `127.0.0.1:8300` with the same arguments llama-switch would
   build, plus your overrides. `--print` shows the command.
 - `bench.py` for short-prompt speed and draft acceptance; `needle.py --fill 0.95 --image`
-  for the worst-case VRAM low point (hold GPU0 at >= 600 MiB free, aim for 1 GB)
+  for the worst-case VRAM low point (hold the card that drives the display, now the RTX 2060 = GPU1, at >= 600 MiB free; about 300 is enough on the other)
   and 10/50/90% recall; `ocr.py` for Hindi OCR accuracy; `quiz.py` for an
   Indian-law / Hindi-deed spot check with an answer key; `ppl.sh` for
   perplexity on the ai-dock build.
@@ -331,7 +370,7 @@ any model whose config changed.
 ## Configuration reference (`config/config.yaml`)
 
 - `server`: `host`, `port`, `backend_port_start/end`, `max_models`, `idle_timeout_minutes`, `health_timeout_seconds`, `sweep_interval_seconds`, `stream_prompt_progress` (default true; see [Prompt-progress keepalive](#prompt-progress-keepalive)).
-- `backend`: `binary` (path to `llama-server`), `env` (notably `LD_LIBRARY_PATH` for CUDA libs), `common_args` (flags prepended to every model invocation), `workdir`, `nvidia_smi`, `ctx_checkpoints` (global default for `--ctx-checkpoints`), `cache_ram` (global default for `--cache-ram`, in MiB).
+- `backend`: `binary` (path to `llama-server`), `env` (notably `LD_LIBRARY_PATH` for CUDA libs), `common_args` (flags prepended to every model invocation), `workdir`, `nvidia_smi`, `vram_headroom` (MB to keep free per GPU), `ctx_checkpoints` (global default for `--ctx-checkpoints`), `cache_ram` (global default for `--cache-ram`, in MiB).
 - `models`: list of `ModelConfig`. Lookup by `id` or `name` (`FindModel` matches `id` exactly, `name` case-insensitively). Each builds its command line via `ModelConfig.BuildArgs`, which uses raw `args` or asks the model's engine. Supports `mmproj` (multimodal), `tensor_split`, `ctx_checkpoints`, `cache_ram`, and freeform `extra_args`. A flag set in a model's `extra_args` replaces the same flag (and its values) from `backend.common_args` rather than being passed twice (`dropOverriddenArgs`; the VRAM-cache snapshot still records the two lists separately). Optional per-model override fields (`engine`, `binary`, `args`, `health_path`, `env`) allow running non-llama-server backends — see [Per-model runtime override](#per-model-runtime-override). Both model lists (`/v1/models`, `/models`) emit `input_modalities` via `ModelConfig.InputModalities()`: `["text","image"]` when `mmproj` is set, else `["text"]`; the optional `vision` bool overrides this (needed for raw-`args` models, whose projector llama-switch can't see). Clients such as sai-portal sync vision capability from it.
 - Path expansion: `~`, `~/...`, and `$VAR` are expanded in config values (`expand()`), including colon-separated `LD_LIBRARY_PATH`-style lists.
 
@@ -397,7 +436,7 @@ journalctl --user -u llama-switch -f
 ## Things to watch out for
 
 - `ReadTimeout`/`WriteTimeout` on the proxy server are intentionally `0` to allow long-lived streaming requests — do not set finite timeouts without accounting for streaming.
-- The VRAM headroom constant is `1024` MB (1 GB) in `ensureCapacityLocked` (`src/backend.go`). It is applied **only to the primary GPU** (CUDA0 / index 0) to account for OS/display-server overhead; secondary GPUs have no display output and thus no headroom. Adjust there if changing the safety margin.
+- `backend.vram_headroom` is the free VRAM (MB) admission control keeps per GPU index, for the desktop and other programs. Default `[1024]` (GPU 0 only). Put the largest value on the card that drives the display. The aggregate fallback adds the values up.
 - Per-GPU admission control (`vramFitsPerGPU` in `src/vram.go`) checks each GPU the model targets individually. If per-GPU profile data is unavailable (legacy cache entries without `gpu_vram`), it falls back to the aggregate VRAM check. Keep this fallback intact.
 - VRAM measurements are validated during profiling (`validateVRAMMeasurement` in `src/vram.go`): rejected if below 256 MB or below the engine's minimum (`Engine.MinVRAMMB`: the model file size, where known). Both the `profile` command and auto-profiling during `serve` enforce this. Rejected measurements are not cached.
 - `waitHealth` polls every 200 ms; large models may take close to `health_timeout_seconds` (default 180 s) to become ready. The proxy returns `503` with `Retry-After: 30` if a model fails to load.

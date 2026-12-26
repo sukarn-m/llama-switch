@@ -75,6 +75,7 @@ const (
 var engines = map[string]Engine{
 	engineLlamaServer: llamaServerEngine{},
 	engineGeneric:     genericEngine{},
+	engineQEngine:     qengineEngine{},
 }
 
 // engineNames returns the registered names, sorted, for error messages.

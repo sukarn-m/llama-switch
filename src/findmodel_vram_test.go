@@ -182,7 +182,7 @@ func TestVRAMFitsPerGPUWithNoPerGPUData(t *testing.T) {
 		Total: 16384, Used: 8192, Free: 8192,
 		GPUs: []GPUInfo{{Total: 16384, Used: 8192, Free: 8192}},
 	}
-	if !vramFitsPerGPU(stats, mc, cache, nil, 1024) {
+	if !vramFitsPerGPU(stats, mc, cache, nil, []int{1024}) {
 		t.Error("expected model to fit (free 8192 > 4096+1024)")
 	}
 }
@@ -198,7 +198,7 @@ func TestVRAMFitsPerGPUWithNoPerGPUDataTooSmall(t *testing.T) {
 		GPUs: []GPUInfo{{Total: 16384, Used: 8192, Free: 8192}},
 	}
 	// 8192 < 8192 + 1024 headroom
-	if vramFitsPerGPU(stats, mc, cache, nil, 1024) {
+	if vramFitsPerGPU(stats, mc, cache, nil, []int{1024}) {
 		t.Error("expected model NOT to fit (free 8192 < 8192+1024)")
 	}
 }
@@ -210,7 +210,7 @@ func TestVRAMFitsPerGPUUnknownVRAM(t *testing.T) {
 	stats := &VRAMStats{
 		GPUs: []GPUInfo{{Total: 16384, Used: 0, Free: 16384}},
 	}
-	if !vramFitsPerGPU(stats, mc, cache, nil, 1024) {
+	if !vramFitsPerGPU(stats, mc, cache, nil, []int{1024}) {
 		t.Error("expected true for unknown VRAM (optimistic)")
 	}
 }
@@ -229,7 +229,7 @@ func TestVRAMFitsPerGPUSingleGPU(t *testing.T) {
 		GPUs: []GPUInfo{{Total: 16384, Used: 4096, Free: 12288}},
 	}
 	// needed 4096 + headroom 1024 = 5120, free = 12288 → fits
-	if !vramFitsPerGPU(stats, mc, cache, nil, 1024) {
+	if !vramFitsPerGPU(stats, mc, cache, nil, []int{1024}) {
 		t.Error("expected model to fit on single GPU")
 	}
 }
@@ -248,7 +248,7 @@ func TestVRAMFitsPerGPUSingleGPUNotEnough(t *testing.T) {
 		GPUs: []GPUInfo{{Total: 16384, Used: 12288, Free: 4096}},
 	}
 	// needed 4096 + headroom 1024 = 5120, free = 4096 → doesn't fit
-	if vramFitsPerGPU(stats, mc, cache, nil, 1024) {
+	if vramFitsPerGPU(stats, mc, cache, nil, []int{1024}) {
 		t.Error("expected model NOT to fit (free 4096 < 4096+1024)")
 	}
 }
@@ -271,7 +271,7 @@ func TestVRAMFitsPerGPUMultiGPU(t *testing.T) {
 	}
 	// GPU0: needs 4096+1024 headroom = 5120, free 8192 → ok
 	// GPU1: needs 4096, no headroom, free 8192 → ok
-	if !vramFitsPerGPU(stats, mc, cache, nil, 1024) {
+	if !vramFitsPerGPU(stats, mc, cache, nil, []int{1024}) {
 		t.Error("expected model to fit across two GPUs")
 	}
 }
@@ -292,7 +292,7 @@ func TestVRAMFitsPerGPUMultiGPUSecondFails(t *testing.T) {
 			{Total: 16384, Used: 14336, Free: 2048}, // GPU1 not enough (2048 < 4096)
 		},
 	}
-	if vramFitsPerGPU(stats, mc, cache, nil, 1024) {
+	if vramFitsPerGPU(stats, mc, cache, nil, []int{1024}) {
 		t.Error("expected model NOT to fit (GPU1 has insufficient free VRAM)")
 	}
 }
@@ -315,7 +315,7 @@ func TestVRAMFitsPerGPUHeadroomOnlyOnPrimary(t *testing.T) {
 			{Total: 16384, Used: 12288, Free: 4096}, // GPU1: exactly needed, no headroom
 		},
 	}
-	if !vramFitsPerGPU(stats, mc, cache, nil, 1024) {
+	if !vramFitsPerGPU(stats, mc, cache, nil, []int{1024}) {
 		t.Error("expected model to fit (GPU1 free == needed, no headroom on secondary)")
 	}
 }
@@ -335,7 +335,7 @@ func TestVRAMFitsPerGPUUnmappedDevice(t *testing.T) {
 		GPUs: []GPUInfo{{Total: 16384, Used: 0, Free: 16384}},
 	}
 	// Should return true since no valid device to check against
-	if !vramFitsPerGPU(stats, mc, cache, nil, 1024) {
+	if !vramFitsPerGPU(stats, mc, cache, nil, []int{1024}) {
 		t.Error("expected true when device can't be mapped (skipped)")
 	}
 }
@@ -436,5 +436,24 @@ func TestDeviceNameToIndex(t *testing.T) {
 				t.Errorf("deviceNameToIndex(%q) = %d, want %d", tt.input, got, tt.want)
 			}
 		})
+	}
+}
+
+func TestVRAMFitsPerGPUHeadroomPerGPU(t *testing.T) {
+	mc := &ModelConfig{ID: "m", Path: "/models/m.gguf", Devices: []string{"CUDA0", "CUDA1"}}
+	cache := VRAMCache{"m": {Vram: 26000, GPUVRAM: []int{22000, 4000}, Config: mc.Snapshot(nil)}}
+	stats := &VRAMStats{Free: 27000, GPUs: []GPUInfo{{Free: 22500}, {Free: 4500}}}
+	for _, tc := range []struct {
+		headroom []int
+		fits     bool
+	}{
+		{nil, true},
+		{[]int{300, 400}, true},
+		{[]int{300, 600}, false}, // the display is on GPU 1
+		{[]int{1024}, false},
+	} {
+		if got := vramFitsPerGPU(stats, mc, cache, nil, tc.headroom); got != tc.fits {
+			t.Errorf("headroom %v: fits = %v, want %v", tc.headroom, got, tc.fits)
+		}
 	}
 }

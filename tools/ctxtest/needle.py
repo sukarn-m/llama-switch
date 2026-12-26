@@ -16,7 +16,7 @@ and asks the model to quote them. With --image, work/test.png is attached
 too, so the vision encoder runs in the same request (the worst case for
 VRAM). While the request runs, nvidia-smi free memory is sampled every
 0.5 s; the minimum per GPU is the number to hold against the headroom rule
-(>= 600 MiB on GPU0, aim for ~1 GB).
+(>= 600 MiB on the card that drives the display, now GPU1).
 
 Run setup.sh once first to create the corpus and the image. Thinking is
 off unless extra-json turns it on. For Muse Glimmer pass

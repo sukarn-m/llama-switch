@@ -73,6 +73,11 @@ type BackendConfig struct {
 	CtxCheckpoints int               `yaml:"ctx_checkpoints"`
 	CacheRAM       int               `yaml:"cache_ram"`
 
+	// VRAMHeadroom is the free VRAM in MB that admission control keeps on
+	// each GPU, by nvidia-smi index, for the desktop and other programs.
+	// GPUs past the end of the list get none. Default: 1024 on GPU 0.
+	VRAMHeadroom []int `yaml:"vram_headroom"`
+
 	// APIKey, when set, is the credential the backends require. The proxy
 	// passes it in the environment variable the model's engine names
 	// (Engine.APIKeyEnv) and sends it on every request, so no other local
@@ -223,6 +228,9 @@ func LoadConfig(path string) (*Config, error) {
 	}
 	if cfg.Backend.NvidiaSMI == "" {
 		cfg.Backend.NvidiaSMI = "nvidia-smi"
+	}
+	if cfg.Backend.VRAMHeadroom == nil {
+		cfg.Backend.VRAMHeadroom = []int{1024}
 	}
 	if cfg.Server.CORSPreflightMaxAge == 0 {
 		cfg.Server.CORSPreflightMaxAge = 600

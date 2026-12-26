@@ -675,7 +675,7 @@ func (bm *BackendManager) ensureCapacityLocked(mc *ModelConfig) (err error) {
 			}
 			// Adjust free VRAM by subtracting pending loads
 			stats := raw.withPending(pendingPerGPU)
-			const headroom = 1024 // 1 GB safety margin (applied to primary GPU only)
+			headroom := bm.cfg.Backend.VRAMHeadroom
 			if vramFitsPerGPU(stats, mc, bm.vramCache, bm.cfg.Backend.CommonArgs, headroom) {
 				break
 			}
@@ -1043,6 +1043,12 @@ func (b *Backend) interrupt() {
 	})
 }
 
+// stopGrace is how long a backend may take to exit before it is killed. A
+// model that runs in a container must get to exit by itself: killing the
+// podman client leaves the container behind, still holding its VRAM. QEngine
+// took 5.4 s when interrupted during its load.
+const stopGrace = 20 * time.Second
+
 // stopLocked kills a backend process and removes it from the map,
 // logging reason so the journal shows why each model was unloaded.
 //
@@ -1064,7 +1070,7 @@ func (bm *BackendManager) stopLocked(id string, b *Backend, reason string) {
 		b.interrupt()
 		select {
 		case <-b.doneCh:
-		case <-time.After(5 * time.Second):
+		case <-time.After(stopGrace):
 			_ = b.cmd.Process.Kill()
 			// The VRAM is only free once the process is gone. Bounded,
 			// because a surviving grandchild can hold the output pipe open.
