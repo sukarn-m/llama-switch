@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -120,8 +121,13 @@ func adaptTranscription(ctx context.Context, m *ModelConfig, boundary string, bo
 // or 0 to let the model choose. Of 100 one- to five-word texts ZONOS3 went on
 // with gibberish after 40; with a rate of 10, after none (2026-12-28). Longer
 // sentences do not need it and sound livelier without.
+//
+// Numbers with a hyphen and long runs of digits take far longer to say than
+// their length suggests, so a rate cuts them off ("FY 2025-26" became "FY 2025").
 func shortSpeechRate(text string) float64 {
 	switch n := len(text); {
+	case longToSayRE.MatchString(text):
+		return 0
 	case n <= 26:
 		return 10
 	case n <= 50:
@@ -131,6 +137,8 @@ func shortSpeechRate(text string) float64 {
 	}
 	return 0
 }
+
+var longToSayRE = regexp.MustCompile(`\d[-–—]\d|\d{5}`)
 
 func setResponse(resp *http.Response, contentType string, data []byte) {
 	resp.Body.Close()

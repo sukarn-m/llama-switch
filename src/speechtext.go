@@ -218,6 +218,7 @@ var (
 	// "₹10-20 lakh", and any "50-100"; the group before is not part of the range.
 	rupeeRangeRE = regexp.MustCompile(`(?i)(?:₹|\brs\b\.?|\binr\b)\s*(` + anyAmount + `(?:\.\d+)?)\s?[-–—]\s?(?:(?:₹|rs\b\.?|inr\b)\s*)?(` + anyAmount + `(?:\.\d+)?)(?:\s*(lakhs?|lacs?|crores?|thousand|million|billion)\b)?(?:\s*/-)?`)
 	rangeRE      = regexp.MustCompile(`(^|[^\pL\pN_.,:/+–—-])(\d+(?:,\d+)*(?:\.\d+)?)\s?[-–—]\s?(\d+(?:,\d+)*(?:\.\d+)?)`)
+	caseNoRE     = regexp.MustCompile(`(^|[^\w/.])(\d{1,6})/((?:19|20)\d{2})\b`) // "Case no. 1234/2025"
 	hashRE       = regexp.MustCompile(`(^|[^\w&#])#(\d{1,5})\b`)
 	perRE        = regexp.MustCompile(`(?i)(\d|rupees|lakh|crore|million|billion|thousand)\s*/\s*(hour|day|night|week|month|year|person|unit|sq)\b`)
 	slashRE      = regexp.MustCompile(`([\pL\pN]+)[)"'”’]?(?:\s+/\s+|/)([("'“‘]?[\pL\pN]+)`)
@@ -252,6 +253,7 @@ func spokenNumbers(text string) string {
 		return out
 	})
 	text = indianRE.ReplaceAllStringFunc(text, indianNumber)
+	text = caseNoRE.ReplaceAllString(text, "$1$2 of $3")  // else "two thousand twenty fifths"
 	text = hashRE.ReplaceAllString(text, "${1}number $2") // else "hashtag 13"
 	text = perRE.ReplaceAllString(text, "$1 per $2")
 	text = spokenSlashes(text)

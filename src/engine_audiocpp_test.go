@@ -162,6 +162,8 @@ func TestSpeechFormats(t *testing.T) {
 	for body, want := range map[string]any{
 		`"input":"Fan fiction"`:                                                    10.0,
 		`"input":"Fan fiction","options":{"speaking_rate_bps":7}`:                  7.0,
+		`"input":"FY 2025-26"`:                                                     nil,
+		`"input":"Call 9876543210"`:                                                nil,
 		`"input":"Fan fiction","options":null`:                                     10.0,
 		`"input":"` + strings.Repeat("a long text ", 9) + `","options":{"seed":1}`: nil,
 	} {

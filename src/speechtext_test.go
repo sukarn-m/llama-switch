@@ -58,6 +58,8 @@ func TestSpokenSymbols(t *testing.T) {
 		"open 24/7 at 80 km/h, 1/2 cup":           "open 24/7 at 80 km/h, 1/2 cup",
 		"₹500/month":                              "500 rupees per month",
 		"(yes)/(no)":                              "(yes) slash (no)",
+		"Case no. 1234/2025, 7/1998":              "Case no. 1234 of 2025, 7 of 1998",
+		"on 45/13/2025 at a/2025":                 "on 45/13/2025 at a slash 2025",
 		"from #38 to #7":                          "from number 38 to number 7",
 		"thinking: #14, #6 and C#, #hashtag, a#1": "thinking: number 14, number 6 and C#, #hashtag, a#1",
 	} {

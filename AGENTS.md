@@ -271,7 +271,8 @@ in `~/.local/share/audiocpp/`, weights in `models/` there.
   gives 0.2 s of silence, because the model makes noises for a bare ".".
 - **Short text babbles:** sent a heading or a few words alone, ZONOS3 went on
   with gibberish in 40 of 100 tries. `pace_short_speech: true` on the model adds
-  a speaking rate (`shortSpeechRate`), which stopped it. Do not try to fix this
+  a speaking rate (`shortSpeechRate`), which stopped it. Texts with hyphenated or
+  long numbers get none, because the rate cuts them off. Do not try to fix this
   with temperature (0 still gave 20 of 100), guidance or the repetition penalty
   (both worse). Test on many different phrases: eight looked perfect at 0.
 - **What Open WebUI sends:** it cleans and splits the text itself first
