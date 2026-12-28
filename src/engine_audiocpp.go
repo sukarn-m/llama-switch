@@ -138,7 +138,7 @@ func shortSpeechRate(text string) float64 {
 	return 0
 }
 
-var longToSayRE = regexp.MustCompile(`\d[-–—]\d|\d{5}`)
+var longToSayRE = regexp.MustCompile(`\d[-–—]\d|\d{5}|(?:\d ){3}`)
 
 func setResponse(resp *http.Response, contentType string, data []byte) {
 	resp.Body.Close()

@@ -264,7 +264,7 @@ in `~/.local/share/audiocpp/`, weights in `models/` there.
   maps every OpenAI voice name (`alloy`, ...) to it; other names get a 400.
 - **Speech input:** `speakable` strips Markdown, URLs down to the host,
   citation marks (`[3]`, Open WebUI's `[1#14]`, `¹`; not `[2023]`) and emoji, and spells out what
-  ZONOS3 misreads: Rs/₹ and lakh/crore grouping, dd.mm.yyyy, sq. ft., `#13` ("number 13"), ranges ("50 to 100") and `/` between words ("slash"). A
+  ZONOS3 misreads: Rs/₹ and lakh/crore grouping, dd.mm.yyyy, sq. ft., `#13` ("number 13"), ranges ("50 to 100"), phone numbers (digit by digit, like any 10-digit number) and `/` between words ("slash"). A
   line that ends without punctuation gets a full stop, which makes the voice
   pause 0.3-0.5 s after a heading; a bare line break makes almost none. Text that
   is only emoji is read by name ("thumbs up emoji"); text with nothing to say

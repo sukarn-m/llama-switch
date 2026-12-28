@@ -237,6 +237,7 @@ func spokenNumbers(text string) string {
 		}
 		return d.Format("2 January 2006")
 	})
+	text = spokenPhones(text)
 	text = spokenRanges(text)
 	text = rupeesRE.ReplaceAllStringFunc(text, func(s string) string {
 		p := rupeesRE.FindStringSubmatch(s)
@@ -275,6 +276,60 @@ func spokenNumbers(text string) string {
 		return unit
 	})
 }
+
+// phoneRE matches the ways phone numbers are written: with a country code, in
+// full, as an Indian mobile or landline number in groups, toll-free, or US style.
+var phoneRE = regexp.MustCompile(`\+91[ -]?(?:\(0?\d{2,4}\)[ -]?\d{6,8}|\d{10}|\d{5}[ -]\d{5}|\d{3}[ -]\d{3}[ -]\d{4}|\d{2}[ -]\d{4}[ -]\d{4}|\d{2,4}[ -]\d{6,8})` +
+	`|\+\d{1,3}[ -]?(?:\(\d{1,4}\)[ -]?)?\d{2,5}(?:[ -]\d{2,5}){1,3}|\+\d{8,15}` +
+	`|\(\d{3}\)[ -]?\d{3}[ -]\d{4}|\(0\d{2,4}\)[ -]?\d{6,8}` +
+	`|0\d{10}|0\d{2}[ -]\d{4}[ -]\d{4}|0\d{2,4}[ -]\d{6,8}` +
+	`|91[ -][6-9]\d{4}[ -]?\d{5}|1[89]\d0[ -]\d{3}[ -]\d{3,4}` +
+	`|(?:1-)?\d{3}-\d{3}-\d{4}|\d{10}|[6-9]\d{4}[ -]\d{5}`)
+
+var (
+	phoneBeforeRE = regexp.MustCompile(`(?i)(?:[\pL\pN_.,:/+–—-]|(?:[₹$€£]|\brs\.?|\binr)\s*)$`)
+	phoneAfterRE  = regexp.MustCompile(`^(?:[\pL\pN_/]|[.,–—-]\d)`)
+)
+
+// spokenPhones spells phone numbers, and any other 10-digit number, digit by
+// digit with a pause between groups. The voice reads them as billions.
+func spokenPhones(text string) string {
+	var out strings.Builder
+	last := 0
+	for _, m := range phoneRE.FindAllStringIndex(text, -1) {
+		number, before := text[m[0]:m[1]], text[last:m[0]]
+		if number[0] != '+' && phoneBeforeRE.MatchString(before) && !labelRE.MatchString(before) || phoneAfterRE.MatchString(text[m[1]:]) {
+			continue
+		}
+		groups := strings.FieldsFunc(number, func(r rune) bool { return !unicode.IsDigit(r) })
+		if a, b := groups[0], groups[len(groups)-1]; len(groups) == 2 && len(a) == 5 && number[0] != '+' &&
+			(a < b && strings.HasSuffix(a, "00") && strings.HasSuffix(b, "00")) {
+			continue // "60000-70000"
+		}
+		var spoken []string
+		if number[0] == '+' {
+			if len(groups) == 1 && strings.HasPrefix(number, "+91") {
+				groups = []string{"91", groups[0][2:]}
+			}
+			out.WriteString(before + "plus ")
+		} else {
+			out.WriteString(before)
+		}
+		for _, g := range groups {
+			if half := (len(g) + 1) / 2; len(g) > 6 { // in full: "98765 43210"
+				spoken = append(spoken, strings.Join(strings.Split(g[:half], ""), " "))
+				g = g[half:]
+			}
+			spoken = append(spoken, strings.Join(strings.Split(g, ""), " "))
+		}
+		out.WriteString(strings.Join(spoken, ", "))
+		last = m[1]
+	}
+	return out.String() + text[last:]
+}
+
+// labelRE matches "Ph:", "Tel.:" and the like, unlike "3:9876543210".
+var labelRE = regexp.MustCompile(`\pL[.:-]+$`)
 
 // spokenRanges turns "50-100" into "50 to 100", which the voice otherwise
 // sometimes reads as "5100". Anything that does not count up is left alone:

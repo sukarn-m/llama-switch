@@ -28,6 +28,35 @@ func TestSpokenNumbers(t *testing.T) {
 	}
 }
 
+func TestSpokenPhones(t *testing.T) {
+	const mobile = "9 8 7 6 5, 4 3 2 1 0"
+	for in, want := range map[string]string{
+		"Call 9876543210.":                     "Call " + mobile + ".",
+		"98765-43210 or 98765 43210":           mobile + " or " + mobile,
+		"Ph:9876543210":                        "Ph:" + mobile,
+		"+919876543210, +91 98765 43210":       "plus 9 1, " + mobile + ", plus 9 1, " + mobile,
+		"+91-98765-43210 and (+91-9876543210)": "plus 9 1, " + mobile + " and (plus 9 1, " + mobile + ")",
+		"91-9876543210":                        "9 1, " + mobile,
+		"022-26543210":                         "0 2 2, 2 6 5 4, 3 2 1 0",
+		"+91 22 2654 3210, (022) 26543210":     "plus 9 1, 2 2, 2 6 5 4, 3 2 1 0, 0 2 2, 2 6 5 4, 3 2 1 0",
+		"1800-123-4567 or 1-800-555-0199":      "1 8 0 0, 1 2 3, 4 5 6 7 or 1, 8 0 0, 5 5 5, 0 1 9 9",
+		"+44 20 7946 0958, 987-654-3210":       "plus 4 4, 2 0, 7 9 4 6, 0 9 5 8, 9 8 7, 6 5 4, 3 2 1 0",
+		"Call 9876543210 2 times":              "Call " + mobile + " 2 times",
+		"+91 98765 43210 25 people":            "plus 9 1, " + mobile + " 25 people",
+		// Not phone numbers.
+		"₹9876543210 and Rs. 1234567890": "987 crore 65 lakh 43 thousand 210 rupees and 123 crore 45 lakh 67 thousand 890 rupees",
+		"$9876543210, 1234567890.55":     "$9876543210, 1234567890.55",
+		"10000-20000, 60000-70000":       "10000 to 20000, 60000 to 70000",
+		"2019-2024 100, 2026-12-28":      "2019 to 2024 100, 2026-12-28",
+		"98765432101, 123456789, +5":     "98765432101, 123456789, +5",
+		"AB9876543210, 4-6 of 2025-26":   "AB9876543210, 4 to 6 of 2025-26",
+	} {
+		if got := spokenNumbers(in); got != want {
+			t.Errorf("spokenNumbers(%q)\n got %q\nwant %q", in, got, want)
+		}
+	}
+}
+
 func TestSpokenRanges(t *testing.T) {
 	for in, want := range map[string]string{
 		"50-100 years of progress":       "50 to 100 years of progress",
@@ -39,7 +68,6 @@ func TestSpokenRanges(t *testing.T) {
 		"5-10 lakh people":               "5 to 10 lakh people",
 		// Not ranges.
 		"won 5-4 in 2025-26":                          "won 5-4 in 2025-26",
-		"1-800-555-0199, 022-26543210":                "1-800-555-0199, 022-26543210",
 		"2026-12-28, 3:30-4:30, 10-11:30, 01-02":      "2026-12-28, 3:30-4:30, 10-11:30, 01-02",
 		"GTG-50014, COVID-19, F-16-18, 20-year, 4-6x": "GTG-50014, COVID-19, F-16-18, 20-year, 4-6x",
 	} {
