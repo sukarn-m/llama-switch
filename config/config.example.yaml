@@ -76,7 +76,7 @@ models:
     path: "~/models/example-model.gguf"
     mmproj: "~/models/mmproj-F32.gguf"   # also makes /v1/models advertise image input
     # vision: true   # override image-input detection (e.g. for raw `args` models)
-    # engine: llama-server   # default; "generic" (default with raw `args`) runs any HTTP server; "qengine" runs QEngine from raw `args`
+    # engine: llama-server   # default; "generic" (default with raw `args`) runs any HTTP server; "qengine" runs QEngine and "audiocpp" audio.cpp (speech), both from raw `args`
     context_size: 0   # 0 = let llama-server use the model's default context
     parallel: 2
     devices: ["CUDA0", "CUDA1"]
@@ -87,3 +87,15 @@ models:
       - "q8_0"
       - "--cache-type-v"
       - "q8_0"
+
+  # Text-to-speech on a second GPU (audio.cpp). Set max_models high enough for
+  # the LLM and the speech models together.
+  # - id: example-tts
+  #   name: Example-TTS
+  #   engine: audiocpp
+  #   binary: "~/audio.cpp/audiocpp_server"
+  #   devices: ["CUDA1"]
+  #   input_modalities: ["text"]      # speech to text: ["audio"]
+  #   output_modalities: ["audio"]    # speech to text: ["text"]
+  #   env: {CUDA_DEVICE_ORDER: "PCI_BUS_ID", CUDA_VISIBLE_DEVICES: "1"}
+  #   args: ["--config", "~/tts.json", "--port", "{port}"]

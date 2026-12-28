@@ -208,8 +208,7 @@ func vramEstimatePerGPU(cache VRAMCache, mc *ModelConfig, commonArgs []string) [
 // and compute buffers (it is taken after the model is healthy).
 // If per-GPU profile data is unavailable, falls back to the aggregate check.
 func vramFitsPerGPU(stats *VRAMStats, mc *ModelConfig, cache VRAMCache, commonArgs []string, headroom []int) bool {
-	perGPU := vramEstimatePerGPU(cache, mc, commonArgs)
-	if perGPU == nil {
+	if vramEstimatePerGPU(cache, mc, commonArgs) == nil {
 		// No per-GPU data: fall back to aggregate check
 		needed := vramEstimate(cache, mc, commonArgs)
 		if needed == 0 {
@@ -220,7 +219,17 @@ func vramFitsPerGPU(stats *VRAMStats, mc *ModelConfig, cache VRAMCache, commonAr
 		}
 		return stats.Free >= needed
 	}
+	return len(vramShortGPUs(stats, mc, cache, commonArgs, headroom)) == 0
+}
 
+// vramShortGPUs lists the GPUs (nvidia-smi indices) that lack the free VRAM
+// vramFitsPerGPU asks for. nil means the per-GPU need is not known.
+func vramShortGPUs(stats *VRAMStats, mc *ModelConfig, cache VRAMCache, commonArgs []string, headroom []int) []int {
+	perGPU := vramEstimatePerGPU(cache, mc, commonArgs)
+	if perGPU == nil {
+		return nil
+	}
+	short := []int{}
 	// Map device names (CUDA0, CUDA1, ...) to nvidia-smi GPU indices.
 	// nvidia-smi lists GPUs in index order; CUDA0 = index 0, etc.
 	for _, devName := range mc.Devices {
@@ -240,10 +249,10 @@ func vramFitsPerGPU(stats *VRAMStats, mc *ModelConfig, cache VRAMCache, commonAr
 			required += headroom[gpuIdx]
 		}
 		if stats.GPUs[gpuIdx].Free < required {
-			return false
+			short = append(short, gpuIdx)
 		}
 	}
-	return true
+	return short
 }
 
 // deviceNameToIndex converts a CUDA device name like "CUDA0" to the

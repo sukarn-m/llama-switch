@@ -57,6 +57,8 @@ var defaultForwardPaths = []string{
 	"/v1/messages",
 	"/v1/audio/transcriptions",
 	"/audio/transcriptions",
+	"/v1/audio/speech",
+	"/audio/speech",
 	"/tts",
 	"/infill",
 	"/tokenize",

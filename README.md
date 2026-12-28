@@ -218,7 +218,7 @@ The service drains active requests (up to `profile_drain_seconds`, default 60s),
 
 ## Engines
 
-An engine is the kind of server a model runs on. `llama-server` is the default; a model with raw `args` uses `generic`, which runs any HTTP server without assuming anything about it. Set `engine:` on a model to choose explicitly. New engines implement the `Engine` interface in `src/engine.go`; see [AGENTS.md](AGENTS.md#engines) for how to add one.
+An engine is the kind of server a model runs on. `llama-server` is the default; a model with raw `args` uses `generic`, which runs any HTTP server without assuming anything about it. `qengine` runs QEngine, and `audiocpp` runs audio.cpp for `/v1/audio/transcriptions` and `/v1/audio/speech` (it needs `ffmpeg` to accept and return formats other than WAV). Set `engine:` on a model to choose explicitly. New engines implement the `Engine` interface in `src/engine.go`; see [AGENTS.md](AGENTS.md#engines) for how to add one.
 
 ## Per-model runtime override
 
@@ -228,7 +228,7 @@ Optional `ModelConfig` fields:
 
 | Field | YAML | Purpose | Default |
 |-------|------|---------|---------|
-| `Engine` | `engine` | Kind of server (`llama-server` or `generic`) | `generic` if `args` is set, else `llama-server` |
+| `Engine` | `engine` | Kind of server (`llama-server`, `generic`, `qengine` or `audiocpp`) | `generic` if `args` is set, else `llama-server` |
 | `Binary` | `binary` | Per-model binary path | `backend.binary` |
 | `Args` | `args` | Raw args with `{port}` placeholder, bypasses llama-server flags | `BuildArgs()` output |
 | `HealthPath` | `health_path` | Custom health check endpoint | `/health` |
@@ -290,6 +290,9 @@ Clients send a standard chat completions request with an `image_url` and receive
 | `src/config.go` | Config types, YAML loading, path expansion, per-model binary/args/env resolution |
 | `src/engine.go` | `Engine` interface, registry, generic engine |
 | `src/engine_llama.go` | llama-server engine: flags, API key, prompt progress |
+| `src/engine_qengine.go` | QEngine engine |
+| `src/engine_audiocpp.go` | audio.cpp engine: speech to text and text to speech, audio format conversion |
+| `src/speechtext.go` | Cleans up text before it is spoken |
 | `src/backend.go` | Backend process lifecycle, port allocation, health checks, LRU eviction, idle sweeper |
 | `src/proxy.go` | HTTP proxy server, model routing, streaming support, load/unload endpoints, model handler hook |
 | `src/chandra_handler.go` | Model handler for Chandra 2 OCR (HTML→markdown, Devanagari fixes, thinking stripping) |

@@ -119,18 +119,35 @@ type ModelConfig struct {
 	// a model accepts images iff Mmproj is set. Set it on models whose
 	// raw Args load a vision projector (or to hide one).
 	Vision *bool `yaml:"vision"`
+
+	// InputModality and OutputModality override what the model lists report
+	// (default: text, plus image with vision, in; text out), so that clients
+	// can tell speech models from chat models.
+	InputModality  []string `yaml:"input_modalities"`
+	OutputModality []string `yaml:"output_modalities"`
 }
 
 // InputModalities reports what the model accepts as input, for the
 // /v1/models and /models catalogs: ["text","image"] for vision models,
 // ["text"] otherwise.
 func (m *ModelConfig) InputModalities() []string {
+	if len(m.InputModality) > 0 {
+		return m.InputModality
+	}
 	vision := m.Mmproj != ""
 	if m.Vision != nil {
 		vision = *m.Vision
 	}
 	if vision {
 		return []string{"text", "image"}
+	}
+	return []string{"text"}
+}
+
+// OutputModalities reports what the model produces, for the same catalogs.
+func (m *ModelConfig) OutputModalities() []string {
+	if len(m.OutputModality) > 0 {
+		return m.OutputModality
 	}
 	return []string{"text"}
 }

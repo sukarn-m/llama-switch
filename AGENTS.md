@@ -23,6 +23,8 @@ The repo is split into `src/`, `config/` and `bin/`, plus a `tools/ctxtest/` tes
 | `src/engine.go` | `Engine` interface, engine registry and selection, `genericEngine` (see [Engines](#engines)). |
 | `src/engine_llama.go` | `llamaServerEngine`: everything specific to llama-server (flag building, path/API-key/VRAM rules, prompt progress). |
 | `src/engine_qengine.go` | `qengineEngine`: QEngine started through raw `args`; turns its first keep-alive comment into an opening chunk. |
+| `src/engine_audiocpp.go` | `audioCppEngine`: speech-to-text and text-to-speech on audio.cpp; audio format conversion with ffmpeg (see [Speech models](#speech-models)). |
+| `src/speechtext.go` | `speakable`: rewrites text before it is spoken (Markdown, citations, Indian money, numbers and dates, emoji). `emoji_en.tsv` holds the emoji names (from Unicode CLDR). |
 | `src/backend.go` | `Backend` (one backend server process) and `BackendManager` (lifecycle, port allocation, health checks, LRU eviction, idle sweeper). Core of the system. |
 | `src/promptprogress.go` | Prompt-progress keepalive: adds `return_progress` to streamed chat requests and rewrites llama-server's progress chunks (see [Prompt-progress keepalive](#prompt-progress-keepalive)). |
 | `src/proxy.go` | `ProxyServer` — the client-facing HTTP server. Routing, model extraction from request body, streaming/non-streaming forwarding, hop-by-hop header stripping. Also contains the model handler hook (`forwardWithHandler`) and `forceNonStream` helper for models that need response post-processing. |
@@ -59,7 +61,7 @@ Client ──HTTP──▶ ProxyServer (:8080)
                      ├─ already loaded? → reuse
                      ├─ else: ensureCapacityLocked
                      │    ├─ enforce MaxModels (evict LRU)
-                     │    └─ enforce per-GPU VRAM + backend.vram_headroom (evict LRU)
+                     │    └─ enforce per-GPU VRAM + backend.vram_headroom (evict LRU on that GPU)
                      ├─ startBackendLocked: alloc port, spawn backend,
                      │    wait for health 200 (HealthTimeoutSeconds)
                      └─ return *Backend
@@ -84,6 +86,7 @@ An engine is the kind of server a model runs on. Everything specific to one serv
 | `llama-server` | default | Builds llama-server flags from the model fields and `backend.common_args`, passes the backend key in `LLAMA_API_KEY`, checks measured VRAM against the `.gguf` size, adds the prompt-progress keepalive |
 | `generic` | the model has raw `args` | Runs `args` as given; no backend API key, no request changes |
 | `qengine` | `engine: qengine` | [QEngine](https://github.com/bpx03/QEngine); needs `binary` and raw `args` (a `podman run` line, see [QEngine models](#qengine-models)). Like `generic`, plus the keepalive rewrite |
+| `audiocpp` | `engine: audiocpp` | Unsloth's build of [audio.cpp](https://github.com/0xShug0/audio.cpp); needs `binary` and raw `args`. Adapts OpenAI audio requests to what the server accepts (see [Speech models](#speech-models)) |
 
 A model's optional `engine` field overrides the choice. Two cases where that matters:
 
@@ -92,7 +95,7 @@ A model's optional `engine` field overrides the choice. Two cases where that mat
 
 `engine` is part of the VRAM cache snapshot, so setting it on a profiled model makes its cached measurement stale.
 
-**To add an engine:** create `src/engine_<name>.go` with a type that embeds `genericEngine`, override what differs (`Name`, `ValidateModel`, `DefaultBinary`, `BuildArgs`, `DefaultHealthPath`, `APIKeyEnv`, `MinVRAMMB`, `PrepareRequest`), and register it in `engines`. `TestThirdEngineEndToEnd` in `src/engine_test.go` is a small working example. Points to know:
+**To add an engine:** create `src/engine_<name>.go` with a type that embeds `genericEngine`, override what differs (`Name`, `ValidateModel`, `DefaultBinary`, `BuildArgs`, `DefaultHealthPath`, `APIKeyEnv`, `MinVRAMMB`, `PrepareRequest`), and register it in `engines`. An engine that must change more than a JSON body (multipart uploads, the whole response) also implements the optional `RequestAdapter`. `TestThirdEngineEndToEnd` in `src/engine_test.go` is a small working example. Points to know:
 
 - `backend.common_args` are llama-server flags in practice; `BuildArgs` receives them and may ignore them. `backend.env` still applies to every model.
 - A server that checks the request's `model` value (vLLM does) needs `PrepareRequest` to rewrite it, since clients may send the model's id or its name in any case.
@@ -158,7 +161,7 @@ Each load logs `[model-id] ready in N.Ns` (process start to healthy). `go test .
 The backends run **Unsloth Studio's prebuilt llama.cpp**, not a locally built
 one: `~/.unsloth/llama.cpp/llama-server` (a symlink into
 `~/.unsloth/llama.cpp/build/bin/`). It is the `unslothai/llama.cpp` fork tag
-`b13656-mix-68a3149` (upstream base `b13656`, commit 29136d488; updated by Unsloth Studio on 2026-12-24; `BUILD_INFO.txt` in that directory), built against the CUDA 13.3
+`b13683-mix-c46bd51` (seen 2026-12-28; Unsloth Studio updates it on its own, so check `BUILD_INFO.txt` in that directory), built against the CUDA 13.3
 toolkit.
 
 - **Runtime deps:** only `libcudart.so.13`, `libcublas.so.13` and
@@ -234,6 +237,50 @@ Syncthing copies to other machines).
 - **Not available:** `/tokenize` and the other llama.cpp helper endpoints.
 - **Updating:** pull the new version, change the digest in `config.yaml`,
   re-run the ctxtest set and `profile`.
+
+## Speech models
+
+`cohere-transcribe-2` (speech to text) and `zonos3-tts` (text to speech) run on
+the RTX 2060 beside Muse or Qwen4, which use only the 3090 (since 2026-12-28;
+the comparison with other models is in the `config.yaml` comments). Both use
+Unsloth Studio's audio.cpp (`~/.unsloth/audio.cpp/audiocpp_server`; Unsloth owns
+that directory, do not edit it). Server settings are `stt.json` and `tts.json`
+in `~/.local/share/audiocpp/`, weights in `models/` there.
+
+- **Endpoints:** `POST /v1/audio/transcriptions` (upload form) and
+  `POST /v1/audio/speech`. `/v1/models` marks the models with
+  `input_modalities` and `output_modalities` (`audio`).
+- **VRAM:** 1629 and 1113 MB right after loading; each grows by a few hundred MB
+  in use. With both loaded and used, 1.8-2.0 GB of the 2060 stayed free.
+- **What unloads them:** the idle timeout, and loading `qwen-27b` or
+  `davidau-27b`, which need part of the 2060. In turn, a speech request while
+  one of those is loaded and idle evicts it. Switching Muse and Qwen4 leaves
+  them alone, because eviction only considers backends on a GPU that is short.
+  Loading takes 1-7 s. `vram_headroom` for the 2060 must leave room for
+  `davidau-27b` (3820 MB there) beside the desktop.
+- **Voice:** "Rupert", a British male voice, as a speaker embedding
+  (`models/zonos3/voices/`). It made far fewer mistakes than the same voice as
+  reference codes (0.6% vs 3.0% wrong words when transcribed back). `tts.json`
+  maps every OpenAI voice name (`alloy`, ...) to it; other names get a 400.
+- **Speech input:** `speakable` strips Markdown, URLs down to the host,
+  citation marks (`[3]`, `¹`; not `[2023]`) and emoji, and spells out what
+  ZONOS3 misreads: Rs/₹ and lakh/crore grouping, dd.mm.yyyy, sq. ft. Text that
+  is only emoji is read by name ("thumbs up emoji"); text with nothing to say
+  gives 0.2 s of silence, because the model makes noises for a bare ".".
+- **Formats:** audio.cpp reads and writes only WAV, so ffmpeg converts. Speech
+  comes back as mp3 (default), opus, aac, flac, wav or pcm, with `speed`
+  0.25-4. Uploads may be anything in `audioDemuxers`, including video files;
+  that list and `-protocol_whitelist file` are a security limit (HLS or concat
+  input could read other files), so do not add playlist formats.
+- **Transcripts** are `json` or `text`. There are no timestamps, so `srt` and
+  `vtt` get a 400. Cohere Transcribe does not support Hindi.
+- **Long recordings** are cut into 20 s chunks (`stt.json`); longer chunks use
+  more VRAM and were not more accurate.
+- **The 5-bit Cohere GGUF was made here** from the Q8_0 one, which is therefore
+  kept in `models/`.
+- **Emoji names:** `src/emoji_en.tsv` comes from the `annotations` and
+  `annotationsDerived` `en.xml` files of Fedora's `cldr-emoji-annotation`
+  (the `tts` entries, without skin tones).
 
 ## Secondary engine: `llama.cpp-cuda` and perplexity testing
 
@@ -371,7 +418,7 @@ any model whose config changed.
 
 - `server`: `host`, `port`, `backend_port_start/end`, `max_models`, `idle_timeout_minutes`, `health_timeout_seconds`, `sweep_interval_seconds`, `stream_prompt_progress` (default true; see [Prompt-progress keepalive](#prompt-progress-keepalive)).
 - `backend`: `binary` (path to `llama-server`), `env` (notably `LD_LIBRARY_PATH` for CUDA libs), `common_args` (flags prepended to every model invocation), `workdir`, `nvidia_smi`, `vram_headroom` (MB to keep free per GPU), `ctx_checkpoints` (global default for `--ctx-checkpoints`), `cache_ram` (global default for `--cache-ram`, in MiB).
-- `models`: list of `ModelConfig`. Lookup by `id` or `name` (`FindModel` matches `id` exactly, `name` case-insensitively). Each builds its command line via `ModelConfig.BuildArgs`, which uses raw `args` or asks the model's engine. Supports `mmproj` (multimodal), `tensor_split`, `ctx_checkpoints`, `cache_ram`, and freeform `extra_args`. A flag set in a model's `extra_args` replaces the same flag (and its values) from `backend.common_args` rather than being passed twice (`dropOverriddenArgs`; the VRAM-cache snapshot still records the two lists separately). Optional per-model override fields (`engine`, `binary`, `args`, `health_path`, `env`) allow running non-llama-server backends — see [Per-model runtime override](#per-model-runtime-override). Both model lists (`/v1/models`, `/models`) emit `input_modalities` via `ModelConfig.InputModalities()`: `["text","image"]` when `mmproj` is set, else `["text"]`; the optional `vision` bool overrides this (needed for raw-`args` models, whose projector llama-switch can't see). Clients such as sai-portal sync vision capability from it.
+- `models`: list of `ModelConfig`. Lookup by `id` or `name` (`FindModel` matches `id` exactly, `name` case-insensitively). Each builds its command line via `ModelConfig.BuildArgs`, which uses raw `args` or asks the model's engine. Supports `mmproj` (multimodal), `tensor_split`, `ctx_checkpoints`, `cache_ram`, and freeform `extra_args`. A flag set in a model's `extra_args` replaces the same flag (and its values) from `backend.common_args` rather than being passed twice (`dropOverriddenArgs`; the VRAM-cache snapshot still records the two lists separately). Optional per-model override fields (`engine`, `binary`, `args`, `health_path`, `env`) allow running non-llama-server backends — see [Per-model runtime override](#per-model-runtime-override). Both model lists (`/v1/models`, `/models`) emit `input_modalities` via `ModelConfig.InputModalities()`: `["text","image"]` when `mmproj` is set, else `["text"]`; audio models set `input_modalities`/`output_modalities` themselves; the optional `vision` bool overrides this (needed for raw-`args` models, whose projector llama-switch can't see). Clients such as sai-portal sync vision capability from it.
 - Path expansion: `~`, `~/...`, and `$VAR` are expanded in config values (`expand()`), including colon-separated `LD_LIBRARY_PATH`-style lists.
 
 **Defaults applied when fields are zero/empty:** `backend_port_start=8201`, `backend_port_end=8299`, `max_models=2`, `idle_timeout_minutes=60`, `health_timeout_seconds=180`, `sweep_interval_seconds=15`, `queue_max_depth=64`, `queue_timeout_seconds=600`, `profile_drain_seconds=60`, `shutdown_drain_seconds=120`, `nvidia_smi="nvidia-smi"`. Validation rejects `server.port` overlapping the backend port range.
@@ -428,7 +475,7 @@ journalctl --user -u llama-switch -f
 - **Add a new HTTP endpoint:** add a path branch in `ProxyServer.handle` (`src/proxy.go`) and a `handleXxx` method. Management/model-list endpoints return JSON; proxying goes through `handleProxy` → `forward`.
 - **Add a model handler:** implement the `ModelHandler` interface in a new `*_handler.go` file under `src/`, register it in `NewModelHandler()` (currently in `src/chandra_handler.go`). The handler intercepts responses in `forwardWithHandler`.
 - **Remove a model handler:** delete its `*_handler.go` and `*_handler_test.go` files from `src/`, remove the registration line in `NewModelHandler()`. The generic infrastructure in `src/proxy.go` can stay.
-- **Change eviction policy:** `ensureCapacityLocked` and `evictLRULocked` in `src/backend.go`. LRU is based on `Backend.lastReq`, updated via `Touch()` on every proxied request.
+- **Change eviction policy:** `ensureCapacityLocked`, `evictLRULocked` and `evictLRUOfLocked` in `src/backend.go`. For VRAM, only backends on a GPU that is short are evicted; `max_models` applies afterwards to any backend. LRU is based on `Backend.lastReq`, updated via `Touch()` on every proxied request.
 - **Change CLI surface:** `src/main.go` `switch cmd` block + `usageText`. `parseConfigArg` handles config-path discovery.
 - **Rebuild after edits:** `go build -o bin/llama-switch ./src` (replaces `bin/llama-switch`); restart the systemd unit if running as a service.
 - **After an engine change:** `config.yaml` is read only at startup, so restart the `llama-switch` unit to apply a new `backend.binary` or `backend.env`. Then re-measure VRAM with `./bin/llama-switch profile --force` (the plain `profile` command reuses cached measurements from `config/vram-cache.json`, which are engine specific).

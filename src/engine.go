@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 )
@@ -56,6 +58,23 @@ type Engine interface {
 	PrepareRequest(s *ServerConfig, m *ModelConfig, path string, body []byte) ([]byte, StreamRewriter)
 }
 
+// RequestAdapter is an optional extra an Engine may implement when its server
+// needs more than PrepareRequest offers: a request body that is not JSON, or
+// a reply that has to be converted.
+type RequestAdapter interface {
+	// AdaptRequest is called with the client's body before PrepareRequest.
+	// An error is the client's fault and is answered with 400.
+	AdaptRequest(ctx context.Context, m *ModelConfig, path, contentType string, body []byte) (AdaptedRequest, error)
+}
+
+// AdaptedRequest is what a RequestAdapter sends to the server instead.
+type AdaptedRequest struct {
+	Body        []byte
+	ContentType string
+	// Response, if set, may replace the reply's body and headers.
+	Response func(ctx context.Context, resp *http.Response) error
+}
+
 // StreamRewriter rewrites one SSE response line by line. It is used by a
 // single response, so it may keep state.
 type StreamRewriter interface {
@@ -76,6 +95,7 @@ var engines = map[string]Engine{
 	engineLlamaServer: llamaServerEngine{},
 	engineGeneric:     genericEngine{},
 	engineQEngine:     qengineEngine{},
+	engineAudioCpp:    audioCppEngine{},
 }
 
 // engineNames returns the registered names, sorted, for error messages.

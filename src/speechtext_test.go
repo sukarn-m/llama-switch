@@ -1,0 +1,78 @@
+package main
+
+import "testing"
+
+func TestSpokenNumbers(t *testing.T) {
+	for in, want := range map[string]string{
+		"The price is Rs. 45,00,000, payable by 14.01.2026.": "The price is 45 lakh rupees, payable by 14 January 2026.",
+		"₹32.5 lakh":                  "32.5 lakh rupees",
+		"Rs 1,23,45,678/- only":       "1 crore 23 lakh 45 thousand 678 rupees only",
+		"INR 500":                     "500 rupees",
+		"Rs. 1,250.50":                "1250 rupees and 50 paise",
+		"Rs.1,250.05":                 "1250 rupees and 5 paise",
+		"₹100.00":                     "100 rupees",
+		"a crowd of 12,34,567 people": "a crowd of 12 lakh 34 thousand 567 people",
+		"on 21/03/2026 and 1-2-1999":  "on 21 March 2026 and 1 February 1999",
+		"2,400 sq. ft. and more":      "2,400 square feet and more",
+		"It is 90 sq. mtrs. The rest": "It is 90 square metres. The rest",
+		"It is 90 sq ft.":             "It is 90 square feet.",
+		// Left for audio.cpp, or not what they look like.
+		"$1,250.50 and 1,234,567":      "$1,250.50 and 1,234,567",
+		"version 10.13.2026, 1.2.3":    "version 10.13.2026, 1.2.3",
+		"hrs 500, cars 20, 31.02.2026": "hrs 500, cars 20, 31.02.2026",
+		"":                             "",
+	} {
+		if got := spokenNumbers(in); got != want {
+			t.Errorf("spokenNumbers(%q)\n got %q\nwant %q", in, got, want)
+		}
+	}
+}
+
+func TestPlainText(t *testing.T) {
+	for in, want := range map[string]string{
+		"statement [3]. next":     "statement. next.",
+		"item [4], a [[1]] b":     "item, a b.",
+		"shown [1][2] and [1, 3]": "shown and.",
+		"[2023] UKSC 5":           "[2023] UKSC 5.",
+		"Methods². text¹²³ more":  "Methods. text more.",
+		"90 m² and x²":            "90 sq m and x squared.",
+		"[1]":                     "",
+		"hello?":                  "hello?",
+		"He said \"yes\"":         "He said \"yes\".",
+		"## Key points\n\n- **Price:** *high*\n- `rent` due\n1. First": "Key points.\n\nPrice: high.\nrent due.\n1. First.",
+		"wrapped\nline here\n\nnew":                                    "wrapped\nline here.\n\nnew.",
+		"See [the Act](https://x.in/a_(b)) at https://www.x.in/a?b=1.": "See the Act at x.in.",
+		"| Item | Cost |\n|---|---|\n| Rent | 5 |":                     "Item, Cost.\n\nRent, 5.",
+		"signed on ____ day of ____ by snake_case_name":                "signed on blank day of blank by snake_case_name.",
+		"2 * 3 * 4 and 2*3*4":                                          "2 * 3 * 4 and 2*3*4.",
+		"Done ✅ 👍🏽 at 20°C":                                            "Done at 20°C.",
+		"```go\nx := 1\n```":                                           "x := 1.",
+	} {
+		if got := plainText(in); got != want {
+			t.Errorf("plainText(%q)\n got %q\nwant %q", in, got, want)
+		}
+	}
+	if got := speakable("- Area 2,400 sq. ft.\n- 90 m² for ₹45,00,000"); got != "Area 2,400 square feet.\n90 square metres for 45 lakh rupees." {
+		t.Errorf("speakable: got %q", got)
+	}
+}
+
+func TestSpeakableEmoji(t *testing.T) {
+	for in, want := range map[string]string{
+		"👍":           "thumbs up emoji.",
+		"👍🏽👍 ✅.":      "thumbs up emoji, check mark button emoji.",
+		"🇮🇳":          "flag of India emoji.",
+		"👨‍👩‍👧":       "family, man, woman, girl emoji.",
+		"❤️":          "red heart emoji.",
+		"1️⃣ First 👍": "1 First.",
+		"Great job 🎉": "Great job.",
+		"---":         "",
+		"[1]":         "",
+		"...":         "",
+		"":            "",
+	} {
+		if got := speakable(in); got != want {
+			t.Errorf("speakable(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -648,17 +649,12 @@ func (bm *BackendManager) ensureCapacityLocked(mc *ModelConfig) (err error) {
 		return fmt.Errorf("waiting for %d model(s) to finish unloading", bm.stopping)
 	}
 
-	// 1. Count limit: evict if loaded + reserved + this model would exceed MaxModels.
-	for len(bm.backends)+othersReserved()+1 > bm.cfg.Server.MaxModels {
-		bm.reserved[mc.ID] = true
-		reason := fmt.Sprintf("max_models (%d) reached, making room for %s",
-			bm.cfg.Server.MaxModels, mc.ID)
-		if err := bm.evictLRULocked(reason); err != nil {
-			return fmt.Errorf("cannot make room for %s: %w", mc.ID, err)
-		}
-	}
-
-	// 2. VRAM limit: evict LRU until estimated VRAM fits on each target GPU.
+	// VRAM comes before the count limit: making room for a model often
+	// frees a slot as well, and the other way round the slot could be taken
+	// from a model on another GPU for nothing.
+recheck:
+	// 1. VRAM limit: evict LRU until estimated VRAM fits on each target GPU.
+	// Only backends on a GPU that is short of memory are evicted.
 	// Account for VRAM that will be consumed by models that have been
 	// admitted but haven't hit nvidia-smi yet.
 	needed := vramEstimate(bm.vramCache, mc, bm.cfg.Backend.CommonArgs)
@@ -679,7 +675,8 @@ func (bm *BackendManager) ensureCapacityLocked(mc *ModelConfig) (err error) {
 			if vramFitsPerGPU(stats, mc, bm.vramCache, bm.cfg.Backend.CommonArgs, headroom) {
 				break
 			}
-			if len(bm.backends) == 0 {
+			onShortGPU := bm.sharesGPU(vramShortGPUs(stats, mc, bm.vramCache, bm.cfg.Backend.CommonArgs, headroom))
+			if !bm.anyBackend(onShortGPU) {
 				// Nothing left to evict. If another model holds a
 				// reservation, its VRAM isn't reflected in nvidia-smi yet:
 				// wait for it (it will signal capacity when its load
@@ -699,7 +696,7 @@ func (bm *BackendManager) ensureCapacityLocked(mc *ModelConfig) (err error) {
 			bm.reserved[mc.ID] = true
 			reason := fmt.Sprintf("not enough VRAM for %s (needs ~%d MB; free %s)",
 				mc.ID, needed, formatFreePerGPU(stats))
-			if err := bm.evictLRULocked(reason); err != nil {
+			if err := bm.evictLRUOfLocked(onShortGPU, reason); err != nil {
 				return err
 			}
 			bm.waitVRAMReleaseLocked(raw.Used, func(now *VRAMStats) bool {
@@ -709,8 +706,48 @@ func (bm *BackendManager) ensureCapacityLocked(mc *ModelConfig) (err error) {
 		}
 	}
 
+	// 2. Count limit: evict if loaded + reserved + this model would exceed MaxModels.
+	if len(bm.backends)+othersReserved()+1 > bm.cfg.Server.MaxModels {
+		bm.reserved[mc.ID] = true
+		reason := fmt.Sprintf("max_models (%d) reached, making room for %s",
+			bm.cfg.Server.MaxModels, mc.ID)
+		if err := bm.evictLRULocked(reason); err != nil {
+			return fmt.Errorf("cannot make room for %s: %w", mc.ID, err)
+		}
+		goto recheck // the lock was released: the VRAM picture may have changed
+	}
+
 	bm.reserved[mc.ID] = true
 	return nil
+}
+
+// sharesGPU returns a filter for the backends that use any of the given GPUs
+// (nvidia-smi indices). It accepts every backend if gpus is nil, and any
+// backend whose GPUs are not known. Caller must hold bm.mu.
+func (bm *BackendManager) sharesGPU(gpus []int) func(id string) bool {
+	return func(id string) bool {
+		mc := bm.cfg.FindModel(id)
+		if gpus == nil || mc == nil || len(mc.Devices) == 0 {
+			return true
+		}
+		for _, dev := range mc.Devices {
+			if i := deviceNameToIndex(dev); i < 0 || slices.Contains(gpus, i) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+// anyBackend reports whether a loaded backend passes the filter. Caller must
+// hold bm.mu.
+func (bm *BackendManager) anyBackend(filter func(id string) bool) bool {
+	for id := range bm.backends {
+		if filter(id) {
+			return true
+		}
+	}
+	return false
 }
 
 // waitVRAMReleaseLocked gives the driver up to a second to return the VRAM
@@ -816,11 +853,17 @@ func (bm *BackendManager) pendingVRAMPerGPU(excludeID string) []int {
 // active requests, logging reason. If all backends are busy, returns an
 // error. Caller must hold bm.mu.
 func (bm *BackendManager) evictLRULocked(reason string) error {
+	return bm.evictLRUOfLocked(func(string) bool { return true }, reason)
+}
+
+// evictLRUOfLocked is evictLRULocked limited to the backends that pass
+// filter. Caller must hold bm.mu.
+func (bm *BackendManager) evictLRUOfLocked(filter func(id string) bool, reason string) error {
 	var oldestID string
 	var oldestTime time.Time
 
 	for id, b := range bm.backends {
-		if b.InFlight() == 0 {
+		if b.InFlight() == 0 && filter(id) {
 			// A freshly started backend is about to serve the request that
 			// triggered its load; evicting it would yank the model out from
 			// under that caller. Once its VRAM has settled it is fair game.

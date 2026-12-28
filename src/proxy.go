@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"strings"
@@ -156,7 +158,8 @@ func (ps *ProxyServer) handleV1Models(w http.ResponseWriter, r *http.Request) {
 			"owned_by": "llama-switch",
 			"status":   map[string]any{"value": statusVal},
 
-			"input_modalities": m.InputModalities(),
+			"input_modalities":  m.InputModalities(),
+			"output_modalities": m.OutputModalities(),
 		}
 		if m.ContextSize > 0 {
 			parallel := m.Parallel
@@ -187,7 +190,8 @@ func (ps *ProxyServer) handleModels(w http.ResponseWriter, r *http.Request) {
 			"path":   expand(m.Path),
 			"status": map[string]any{"value": statusVal},
 
-			"input_modalities": m.InputModalities(),
+			"input_modalities":  m.InputModalities(),
+			"output_modalities": m.OutputModalities(),
 		}
 		if m.ContextSize > 0 {
 			parallel := m.Parallel
@@ -365,7 +369,7 @@ func (ps *ProxyServer) handleProxy(w http.ResponseWriter, r *http.Request) {
 		r.Body.Close()
 	}
 
-	modelID, err := extractModel(bodyBytes)
+	modelID, err := requestModel(r.Header.Get("Content-Type"), bodyBytes)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("could not determine model: %v", err))
 		return
@@ -424,7 +428,17 @@ func (ps *ProxyServer) forward(w http.ResponseWriter, r *http.Request, bodyBytes
 
 	// Let the model's engine adapt the request and its response stream.
 	var rewriter StreamRewriter
+	var adapted AdaptedRequest
 	if mc := ps.cfg.FindModel(backend.ID); mc != nil {
+		if a, ok := mc.engine().(RequestAdapter); ok {
+			var err error
+			adapted, err = a.AdaptRequest(r.Context(), mc, r.URL.Path, r.Header.Get("Content-Type"), bodyBytes)
+			if err != nil {
+				writeJSONError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			bodyBytes = adapted.Body
+		}
 		bodyBytes, rewriter = mc.engine().PrepareRequest(&ps.cfg.Server, mc, r.URL.Path, bodyBytes)
 	}
 
@@ -442,6 +456,9 @@ func (ps *ProxyServer) forward(w http.ResponseWriter, r *http.Request, bodyBytes
 		for _, v := range values {
 			proxyReq.Header.Add(key, v)
 		}
+	}
+	if adapted.ContentType != "" {
+		proxyReq.Header.Set("Content-Type", adapted.ContentType)
 	}
 	// Forward the original Host (HTTP-2 fix: use proxyReq.Host, not Header.Set)
 	proxyReq.Host = r.Host
@@ -467,7 +484,13 @@ func (ps *ProxyServer) forward(w http.ResponseWriter, r *http.Request, bodyBytes
 		http.Error(w, fmt.Sprintf("backend request failed: %v", err), http.StatusBadGateway)
 		return
 	}
-	defer resp.Body.Close()
+	defer func() { resp.Body.Close() }() // adapted.Response may replace the body
+	if adapted.Response != nil {
+		if err := adapted.Response(r.Context(), resp); err != nil {
+			writeJSONError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+	}
 
 	// Copy response headers, minus hop-by-hop and CORS headers.
 	// The backend's Access-Control-* headers are dropped: CORS is decided
@@ -620,6 +643,35 @@ func readAllSized(r io.Reader, size int64) ([]byte, error) {
 	}
 	_, err := buf.ReadFrom(r)
 	return buf.Bytes(), err
+}
+
+// requestModel returns the model a request names, in a JSON body or in the
+// "model" field of an upload form (OpenAI's audio transcriptions).
+func requestModel(contentType string, body []byte) (string, error) {
+	mt, params, err := mime.ParseMediaType(contentType)
+	if err != nil || mt != "multipart/form-data" {
+		return extractModel(body)
+	}
+	mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	for {
+		p, err := mr.NextPart()
+		if err == io.EOF {
+			return "", errors.New("missing or empty 'model' field in upload form")
+		}
+		if err != nil {
+			return "", fmt.Errorf("invalid multipart body: %w", err)
+		}
+		if p.FormName() != "model" {
+			continue
+		}
+		v, err := io.ReadAll(io.LimitReader(p, 1024))
+		if err != nil {
+			return "", fmt.Errorf("invalid multipart body: %w", err)
+		}
+		if name := strings.TrimSpace(string(v)); name != "" {
+			return name, nil
+		}
+	}
 }
 
 func extractModel(body []byte) (string, error) {
