@@ -89,8 +89,9 @@ var (
 	scoresRE = regexp.MustCompile(`(^|[^\w])_{1,3}([^\s_](?:[^_\n]*[^\s_])?)_{1,3}($|[^\w])`)
 	strikeRE = regexp.MustCompile(`~~([^~\n]+)~~`)
 	blankRE  = regexp.MustCompile(`_{3,}`)
-	// Not a year: "[2023] UKSC 5". Open WebUI writes [source#passage]: "[1#14]".
-	citeRE    = regexp.MustCompile(`\s*(?:\[+` + citeNum + `(?:\s*[,–-]\s*` + citeNum + `)*\]+)+`)
+	// Not a year: "[2023] UKSC 5". Open WebUI writes [source#passage]: "[1#14]",
+	// and its own cleanup turns "[1#14][1#16]" into a bare "1#14".
+	citeRE    = regexp.MustCompile(`\s*(?:\[+` + citeNum + `(?:\s*[,–-]\s*` + citeNum + `)*\]+|\b\d{1,3}#\d+\b)+`)
 	unit2RE   = regexp.MustCompile(`\b(ft|m|km|yd)²`)
 	squaredRE = regexp.MustCompile(`\b([a-zA-Z])([²³])`)
 	superRE   = regexp.MustCompile(` ?[⁰¹²³⁴⁵⁶⁷⁸⁹]+`)

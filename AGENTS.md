@@ -267,6 +267,11 @@ in `~/.local/share/audiocpp/`, weights in `models/` there.
   ZONOS3 misreads: Rs/₹ and lakh/crore grouping, dd.mm.yyyy, sq. ft. Text that
   is only emoji is read by name ("thumbs up emoji"); text with nothing to say
   gives 0.2 s of silence, because the model makes noises for a bare ".".
+- **What Open WebUI sends:** it cleans and splits the text itself first
+  (`getMessageContentParts` in its `src/lib/utils/index.ts`), so test with its
+  output, not with raw Markdown. Its response splitting "Paragraphs" and "None"
+  delete the number from "## 1. Title" and "1. item"; "Punctuation" keeps it.
+  llama-switch cannot restore it.
 - **Formats:** audio.cpp reads and writes only WAV, so ffmpeg converts. Speech
   comes back as mp3 (default), opus, aac, flac, wav or pcm, with `speed`
   0.25-4. Uploads may be anything in `audioDemuxers`, including video files;
