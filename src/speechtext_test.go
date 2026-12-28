@@ -28,11 +28,32 @@ func TestSpokenNumbers(t *testing.T) {
 	}
 }
 
+func TestSpokenRanges(t *testing.T) {
+	for in, want := range map[string]string{
+		"50-100 years of progress":       "50 to 100 years of progress",
+		"pages 10–12, 3 - 5% and 1.5-2":  "pages 10 to 12, 3 to 5% and 1.5 to 2",
+		"1,000-2,000 (2019-2024), #5-7.": "1,000 to 2,000 (2019 to 2024), number 5 to 7.",
+		"a 5-10-fold rise in 7-8 days":   "a 5 to 10-fold rise in 7 to 8 days",
+		"Rs. 10-20 lakh":                 "10 to 20 lakh rupees",
+		"₹1,00,000-₹2,50,000":            "1 lakh to 2 lakh 50 thousand rupees",
+		"5-10 lakh people":               "5 to 10 lakh people",
+		// Not ranges.
+		"won 5-4 in 2025-26":                          "won 5-4 in 2025-26",
+		"1-800-555-0199, 022-26543210":                "1-800-555-0199, 022-26543210",
+		"2026-12-28, 3:30-4:30, 10-11:30, 01-02":      "2026-12-28, 3:30-4:30, 10-11:30, 01-02",
+		"GTG-50014, COVID-19, F-16-18, 20-year, 4-6x": "GTG-50014, COVID-19, F-16-18, 20-year, 4-6x",
+	} {
+		if got := spokenNumbers(in); got != want {
+			t.Errorf("spokenNumbers(%q)\n got %q\nwant %q", in, got, want)
+		}
+	}
+}
+
 func TestSpokenSymbols(t *testing.T) {
 	for in, want := range map[string]string{
 		"a Harvard/HBR review":                    "a Harvard slash HBR review",
 		"a work friend / coworker":                "a work friend slash coworker",
-		"Renaissance / 50-100 years / Cybercab":   "Renaissance slash 50-100 years slash Cybercab",
+		"Renaissance / 50-100 years / Cybercab":   "Renaissance slash 50 to 100 years slash Cybercab",
 		"red/green/blue and/or TCP/IP":            "red slash green slash blue and or TCP IP",
 		"open 24/7 at 80 km/h, 1/2 cup":           "open 24/7 at 80 km/h, 1/2 cup",
 		"₹500/month":                              "500 rupees per month",

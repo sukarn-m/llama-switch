@@ -215,10 +215,13 @@ var (
 	rupeesRE = regexp.MustCompile(`(?i)(?:₹|\brs\b\.?|\binr\b)\s*(` + anyAmount + `)(\.\d+)?(?:\s*(lakhs?|lacs?|crores?|thousand|million|billion)\b)?(?:\s*/-)?`)
 	indianRE = regexp.MustCompile(`\b(` + indianGrouped + `)\b`)
 	dateRE   = regexp.MustCompile(`\b(\d{1,2})([./-])(\d{1,2})([./-])(\d{4})\b`)
-	hashRE   = regexp.MustCompile(`(^|[^\w&#])#(\d{1,5})\b`)
-	perRE    = regexp.MustCompile(`(?i)(\d|rupees|lakh|crore|million|billion|thousand)\s*/\s*(hour|day|night|week|month|year|person|unit|sq)\b`)
-	slashRE  = regexp.MustCompile(`([\pL\pN]+)[)"'”’]?(?:\s+/\s+|/)([("'“‘]?[\pL\pN]+)`)
-	squareRE = regexp.MustCompile(`(?i)\bsq\.?\s*(ft|feet|mtrs?|metres?|meters?|m|yds?|yards?)\b(\.(?:\s+[a-z])?)?`)
+	// "₹10-20 lakh", and any "50-100"; the group before is not part of the range.
+	rupeeRangeRE = regexp.MustCompile(`(?i)(?:₹|\brs\b\.?|\binr\b)\s*(` + anyAmount + `(?:\.\d+)?)\s?[-–—]\s?(?:(?:₹|rs\b\.?|inr\b)\s*)?(` + anyAmount + `(?:\.\d+)?)(?:\s*(lakhs?|lacs?|crores?|thousand|million|billion)\b)?(?:\s*/-)?`)
+	rangeRE      = regexp.MustCompile(`(^|[^\pL\pN_.,:/+–—-])(\d+(?:,\d+)*(?:\.\d+)?)\s?[-–—]\s?(\d+(?:,\d+)*(?:\.\d+)?)`)
+	hashRE       = regexp.MustCompile(`(^|[^\w&#])#(\d{1,5})\b`)
+	perRE        = regexp.MustCompile(`(?i)(\d|rupees|lakh|crore|million|billion|thousand)\s*/\s*(hour|day|night|week|month|year|person|unit|sq)\b`)
+	slashRE      = regexp.MustCompile(`([\pL\pN]+)[)"'”’]?(?:\s+/\s+|/)([("'“‘]?[\pL\pN]+)`)
+	squareRE     = regexp.MustCompile(`(?i)\bsq\.?\s*(ft|feet|mtrs?|metres?|meters?|m|yds?|yards?)\b(\.(?:\s+[a-z])?)?`)
 )
 
 func spokenNumbers(text string) string {
@@ -233,6 +236,7 @@ func spokenNumbers(text string) string {
 		}
 		return d.Format("2 January 2006")
 	})
+	text = spokenRanges(text)
 	text = rupeesRE.ReplaceAllStringFunc(text, func(s string) string {
 		p := rupeesRE.FindStringSubmatch(s)
 		amount, fraction, unit := p[1], p[2], p[3]
@@ -268,6 +272,44 @@ func spokenNumbers(text string) string {
 		}
 		return unit
 	})
+}
+
+// spokenRanges turns "50-100" into "50 to 100", which the voice otherwise
+// sometimes reads as "5100". Anything that does not count up is left alone:
+// scores ("5-4"), financial years ("2025-26"), phone numbers, dates, times.
+func spokenRanges(text string) string {
+	text = rupeeRangeRE.ReplaceAllStringFunc(text, func(s string) string {
+		p := rupeeRangeRE.FindStringSubmatch(s)
+		if !countsUp(p[1], p[2]) {
+			return s
+		}
+		if p[3] != "" {
+			return p[1] + " to " + p[2] + " " + p[3] + " rupees"
+		}
+		return indianNumber(p[1]) + " to " + indianNumber(p[2]) + " rupees"
+	})
+	var out strings.Builder
+	last := 0
+	for _, m := range rangeRE.FindAllStringSubmatchIndex(text, -1) {
+		from, to, rest := text[m[4]:m[5]], text[m[6]:m[7]], text[m[1]:]
+		if !countsUp(from, to) || rangeGoesOnRE.MatchString(rest) {
+			continue
+		}
+		out.WriteString(text[last:m[4]] + from + " to " + to)
+		last = m[1]
+	}
+	return out.String() + text[last:]
+}
+
+// rangeGoesOnRE matches what follows two numbers that are part of something
+// longer: "1-800-555", "10-11:30", "3-4x4".
+var rangeGoesOnRE = regexp.MustCompile(`^(?:[-–—:/]\d|[\pL_])`)
+
+func countsUp(from, to string) bool {
+	a, errA := strconv.ParseFloat(strings.ReplaceAll(from, ",", ""), 64)
+	b, errB := strconv.ParseFloat(strings.ReplaceAll(to, ",", ""), 64)
+	padded := func(s string) bool { return len(s) > 1 && s[0] == '0' && s[1] != '.' }
+	return errA == nil && errB == nil && a < b && !padded(from) && !padded(to)
 }
 
 // spokenSlashes replaces a slash between words, which the voice sometimes
