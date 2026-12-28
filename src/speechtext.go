@@ -82,14 +82,15 @@ var (
 	numberedRE = regexp.MustCompile(`^\s*\d{1,3}[.)]\s+`)
 	quoteRE    = regexp.MustCompile(`^\s*(?:>\s?)+`)
 
-	linkRE    = regexp.MustCompile(`!?\[([^\[\]\n]*)\]\([^()\s]*(?:\([^()\s]*\)[^()\s]*)*(?:\s+"[^"\n]*")?\)`)
-	urlRE     = regexp.MustCompile(`<?\bhttps?://(?:www\.)?([^/\s<>()?#]+)[^\s<>()]*>?`)
-	codeRE    = regexp.MustCompile("`+([^`\n]+)`+")
-	starsRE   = regexp.MustCompile(`(^|[^\w*])\*{1,3}([^\s*](?:[^*\n]*[^\s*])?)\*{1,3}`)
-	scoresRE  = regexp.MustCompile(`(^|[^\w])_{1,3}([^\s_](?:[^_\n]*[^\s_])?)_{1,3}($|[^\w])`)
-	strikeRE  = regexp.MustCompile(`~~([^~\n]+)~~`)
-	blankRE   = regexp.MustCompile(`_{3,}`)
-	citeRE    = regexp.MustCompile(`\s*(?:\[+\d{1,3}(?:\s*[,–-]\s*\d{1,3})*\]+)+`) // not a year: "[2023] UKSC 5"
+	linkRE   = regexp.MustCompile(`!?\[([^\[\]\n]*)\]\([^()\s]*(?:\([^()\s]*\)[^()\s]*)*(?:\s+"[^"\n]*")?\)`)
+	urlRE    = regexp.MustCompile(`<?\bhttps?://(?:www\.)?([^/\s<>()?#]+)[^\s<>()]*>?`)
+	codeRE   = regexp.MustCompile("`+([^`\n]+)`+")
+	starsRE  = regexp.MustCompile(`(^|[^\w*])\*{1,3}([^\s*](?:[^*\n]*[^\s*])?)\*{1,3}`)
+	scoresRE = regexp.MustCompile(`(^|[^\w])_{1,3}([^\s_](?:[^_\n]*[^\s_])?)_{1,3}($|[^\w])`)
+	strikeRE = regexp.MustCompile(`~~([^~\n]+)~~`)
+	blankRE  = regexp.MustCompile(`_{3,}`)
+	// Not a year: "[2023] UKSC 5". Open WebUI writes [source#passage]: "[1#14]".
+	citeRE    = regexp.MustCompile(`\s*(?:\[+` + citeNum + `(?:\s*[,–-]\s*` + citeNum + `)*\]+)+`)
 	unit2RE   = regexp.MustCompile(`\b(ft|m|km|yd)²`)
 	squaredRE = regexp.MustCompile(`\b([a-zA-Z])([²³])`)
 	superRE   = regexp.MustCompile(` ?[⁰¹²³⁴⁵⁶⁷⁸⁹]+`)
@@ -189,6 +190,7 @@ func endSentence(s string) string {
 // ── Numbers, money, dates ────────────────────
 
 const (
+	citeNum       = `\d{1,3}(?:#\d+)?`
 	indianGrouped = `\d{1,2}(?:,\d{2})+,\d{3}`
 	anyAmount     = `(?:` + indianGrouped + `|\d{1,3}(?:,\d{3})+|\d+)`
 )

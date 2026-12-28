@@ -263,7 +263,7 @@ in `~/.local/share/audiocpp/`, weights in `models/` there.
   reference codes (0.6% vs 3.0% wrong words when transcribed back). `tts.json`
   maps every OpenAI voice name (`alloy`, ...) to it; other names get a 400.
 - **Speech input:** `speakable` strips Markdown, URLs down to the host,
-  citation marks (`[3]`, `¹`; not `[2023]`) and emoji, and spells out what
+  citation marks (`[3]`, Open WebUI's `[1#14]`, `¹`; not `[2023]`) and emoji, and spells out what
   ZONOS3 misreads: Rs/₹ and lakh/crore grouping, dd.mm.yyyy, sq. ft. Text that
   is only emoji is read by name ("thumbs up emoji"); text with nothing to say
   gives 0.2 s of silence, because the model makes noises for a bare ".".
