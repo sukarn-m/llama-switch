@@ -97,5 +97,6 @@ models:
   #   devices: ["CUDA1"]
   #   input_modalities: ["text"]      # speech to text: ["audio"]
   #   output_modalities: ["audio"]    # speech to text: ["text"]
+  #   pace_short_speech: true         # ZONOS3 only: stops babble after short texts
   #   env: {CUDA_DEVICE_ORDER: "PCI_BUS_ID", CUDA_VISIBLE_DEVICES: "1"}
   #   args: ["--config", "~/tts.json", "--port", "{port}"]

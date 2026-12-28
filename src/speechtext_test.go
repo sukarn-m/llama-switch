@@ -28,6 +28,24 @@ func TestSpokenNumbers(t *testing.T) {
 	}
 }
 
+func TestSpokenSymbols(t *testing.T) {
+	for in, want := range map[string]string{
+		"a Harvard/HBR review":                    "a Harvard slash HBR review",
+		"a work friend / coworker":                "a work friend slash coworker",
+		"Renaissance / 50-100 years / Cybercab":   "Renaissance slash 50-100 years slash Cybercab",
+		"red/green/blue and/or TCP/IP":            "red slash green slash blue and or TCP IP",
+		"open 24/7 at 80 km/h, 1/2 cup":           "open 24/7 at 80 km/h, 1/2 cup",
+		"₹500/month":                              "500 rupees per month",
+		"(yes)/(no)":                              "(yes) slash (no)",
+		"from #38 to #7":                          "from number 38 to number 7",
+		"thinking: #14, #6 and C#, #hashtag, a#1": "thinking: number 14, number 6 and C#, #hashtag, a#1",
+	} {
+		if got := spokenNumbers(in); got != want {
+			t.Errorf("spokenNumbers(%q)\n got %q\nwant %q", in, got, want)
+		}
+	}
+}
+
 func TestPlainText(t *testing.T) {
 	for in, want := range map[string]string{
 		"statement [3]. next":                                    "statement. next.",
@@ -39,13 +57,18 @@ func TestPlainText(t *testing.T) {
 		"operations and fraud 1#1.":        "operations and fraud.",
 		"groups 1#14[1#28], and more 2#3":  "groups, and more.",
 		"1. AI-augmented cyber operations": "1. AI-augmented cyber operations.",
-		"issue #12 and [a#b]":              "issue #12 and [a#b].",
-		"[2023] UKSC 5":                    "[2023] UKSC 5.",
-		"Methods². text¹²³ more":           "Methods. text more.",
-		"90 m² and x²":                     "90 sq m and x squared.",
-		"[1]":                              "",
-		"hello?":                           "hello?",
-		"He said \"yes\"":                  "He said \"yes\".",
+		// As Open WebUI sends it: no heading marks, no blank lines.
+		"Fan fiction\nDylan is dismissive.\nGeneral advice\n9 people": "Fan fiction.\nDylan is dismissive.\nGeneral advice.\n9 people.",
+		"a review of the\nHarvard list":                               "a review of the\nHarvard list.",
+		"**15.\nGenerating images**":                                  "15.\nGenerating images.",
+		"## 1\\. Title":                                               "1. Title.",
+		"issue #12 and [a#b]":                                         "issue #12 and [a#b].",
+		"[2023] UKSC 5":                                               "[2023] UKSC 5.",
+		"Methods². text¹²³ more":                                      "Methods. text more.",
+		"90 m² and x²":                                                "90 sq m and x squared.",
+		"[1]":                                                         "",
+		"hello?":                                                      "hello?",
+		"He said \"yes\"":                                             "He said \"yes\".",
 		"## Key points\n\n- **Price:** *high*\n- `rent` due\n1. First": "Key points.\n\nPrice: high.\nrent due.\n1. First.",
 		"wrapped\nline here\n\nnew":                                    "wrapped\nline here.\n\nnew.",
 		"See [the Act](https://x.in/a_(b)) at https://www.x.in/a?b=1.": "See the Act at x.in.",

@@ -155,6 +155,22 @@ func TestSpeechFormats(t *testing.T) {
 	if rec := post(`{"model":"voice","input":"x","response_format":"pcm","speed":2}`); rec.Code != 200 || rec.Body.Len() > 50000 {
 		t.Errorf("speed 2: %d, %d bytes", rec.Code, rec.Body.Len())
 	}
+	if got["options"] != nil {
+		t.Errorf("options sent to a model without pace_short_speech: %v", got["options"])
+	}
+	ps.cfg.FindModel("voice").PaceShortSpeech = true
+	for body, want := range map[string]any{
+		`"input":"Fan fiction"`:                                                    10.0,
+		`"input":"Fan fiction","options":{"speaking_rate_bps":7}`:                  7.0,
+		`"input":"Fan fiction","options":null`:                                     10.0,
+		`"input":"` + strings.Repeat("a long text ", 9) + `","options":{"seed":1}`: nil,
+	} {
+		rec := post(`{"model":"voice","response_format":"wav",` + body + `}`)
+		options, _ := got["options"].(map[string]any)
+		if rec.Code != 200 || options["speaking_rate_bps"] != want {
+			t.Errorf("%s: %d, options %v, want rate %v", body, rec.Code, options, want)
+		}
+	}
 	if rec := post(`{"model":"voice","input":"x"}`); rec.Header().Get("Content-Type") != "audio/mpeg" {
 		t.Errorf("default format: %s, want MP3 as in the OpenAI API", rec.Header().Get("Content-Type"))
 	}

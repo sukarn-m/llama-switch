@@ -125,6 +125,9 @@ type ModelConfig struct {
 	// can tell speech models from chat models.
 	InputModality  []string `yaml:"input_modalities"`
 	OutputModality []string `yaml:"output_modalities"`
+	// PaceShortSpeech gives a text-to-speech model a speaking rate for short
+	// texts. ZONOS3 often babbles on after a heading or a single word without.
+	PaceShortSpeech bool `yaml:"pace_short_speech,omitempty"`
 }
 
 // InputModalities reports what the model accepts as input, for the

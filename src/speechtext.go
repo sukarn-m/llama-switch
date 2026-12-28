@@ -95,6 +95,8 @@ var (
 	unit2RE   = regexp.MustCompile(`\b(ft|m|km|yd)²`)
 	squaredRE = regexp.MustCompile(`\b([a-zA-Z])([²³])`)
 	superRE   = regexp.MustCompile(` ?[⁰¹²³⁴⁵⁶⁷⁸⁹]+`)
+	openEndRE = regexp.MustCompile(`(?i)\b(?:a|an|the|of|to|in|on|at|by|for|from|with|and|or|but|is|are|was|were|that)$`)
+	escapeRE  = regexp.MustCompile("\\\\([!-/:-@\\[-`{-~])")
 	spacesRE  = regexp.MustCompile(`[ \t]{2,}`)
 )
 
@@ -138,15 +140,27 @@ func plainText(text string) string {
 		if i > 0 {
 			out.WriteByte('\n')
 		}
-		if last := i == len(lines)-1; l.ends || last || lines[i+1].block || lines[i+1].text == "" {
-			l.text = endSentence(l.text) // or it runs into the next one
+		if l.ends || i == len(lines)-1 || lines[i+1].block || startsBlock(l.text, lines[i+1].text) {
+			l.text = endSentence(l.text) // for a pause, or it runs into the next one
 		}
 		out.WriteString(l.text)
 	}
 	return strings.TrimSpace(out.String())
 }
 
+// startsBlock reports whether next begins a new sentence or paragraph after
+// line, instead of being the same sentence wrapped. Open WebUI has already
+// removed heading marks and blank lines, so only the words are left to go by.
+func startsBlock(line, next string) bool {
+	if next == "" {
+		return true
+	}
+	first, _ := utf8.DecodeRuneInString(strings.TrimLeft(next, `"'(“‘*_`))
+	return !unicode.IsLower(first) && !openEndRE.MatchString(line)
+}
+
 func plainInline(s string) string {
+	s = escapeRE.ReplaceAllString(s, "$1")
 	s = linkRE.ReplaceAllString(s, "$1")
 	s = urlRE.ReplaceAllStringFunc(s, func(u string) string {
 		host := strings.TrimRight(urlRE.FindStringSubmatch(u)[1], ".,;:!'\"")
@@ -158,6 +172,7 @@ func plainInline(s string) string {
 	s = scoresRE.ReplaceAllString(s, "$1$2$3")
 	s = strikeRE.ReplaceAllString(s, "$1")
 	s = blankRE.ReplaceAllString(s, " blank ")
+	s = strings.ReplaceAll(s, "**", "") // half of a pair that was split up
 	s = citeRE.ReplaceAllString(s, "")
 	s = unit2RE.ReplaceAllString(s, "sq $1")
 	s = squaredRE.ReplaceAllStringFunc(s, func(m string) string {
@@ -200,6 +215,9 @@ var (
 	rupeesRE = regexp.MustCompile(`(?i)(?:₹|\brs\b\.?|\binr\b)\s*(` + anyAmount + `)(\.\d+)?(?:\s*(lakhs?|lacs?|crores?|thousand|million|billion)\b)?(?:\s*/-)?`)
 	indianRE = regexp.MustCompile(`\b(` + indianGrouped + `)\b`)
 	dateRE   = regexp.MustCompile(`\b(\d{1,2})([./-])(\d{1,2})([./-])(\d{4})\b`)
+	hashRE   = regexp.MustCompile(`(^|[^\w&#])#(\d{1,5})\b`)
+	perRE    = regexp.MustCompile(`(?i)(\d|rupees|lakh|crore|million|billion|thousand)\s*/\s*(hour|day|night|week|month|year|person|unit|sq)\b`)
+	slashRE  = regexp.MustCompile(`([\pL\pN]+)[)"'”’]?(?:\s+/\s+|/)([("'“‘]?[\pL\pN]+)`)
 	squareRE = regexp.MustCompile(`(?i)\bsq\.?\s*(ft|feet|mtrs?|metres?|meters?|m|yds?|yards?)\b(\.(?:\s+[a-z])?)?`)
 )
 
@@ -230,6 +248,9 @@ func spokenNumbers(text string) string {
 		return out
 	})
 	text = indianRE.ReplaceAllStringFunc(text, indianNumber)
+	text = hashRE.ReplaceAllString(text, "${1}number $2") // else "hashtag 13"
+	text = perRE.ReplaceAllString(text, "$1 per $2")
+	text = spokenSlashes(text)
 	return squareRE.ReplaceAllStringFunc(text, func(s string) string {
 		p := squareRE.FindStringSubmatch(s)
 		unit := "square feet"
@@ -247,6 +268,40 @@ func spokenNumbers(text string) string {
 		}
 		return unit
 	})
+}
+
+// spokenSlashes replaces a slash between words, which the voice sometimes
+// garbles, with the word: "Harvard/HBR" becomes "Harvard slash HBR". It leaves numbers and units
+// ("24/7", "80 km/h") to audio.cpp.
+func spokenSlashes(text string) string {
+	var out strings.Builder
+	for {
+		m := slashRE.FindStringSubmatchIndex(text)
+		if m == nil {
+			out.WriteString(text)
+			return out.String()
+		}
+		left, right := text[m[2]:m[3]], strings.TrimLeft(text[m[4]:m[5]], `("'“‘`)
+		gap := text[m[3]:m[4]]
+		sep := " slash "
+		switch before := strings.TrimRight(text[:m[2]], " "); {
+		case !strings.Contains(gap, " ") && (isNumber(left) && isNumber(right) || before != "" && isNumber(before[len(before)-1:]) && len(left) <= 3):
+			sep = "/"
+		case strings.EqualFold(left, "and") || len(left) <= 4 && len(right) <= 4 && isUpper(left) && isUpper(right):
+			sep = " " // "and/or", "TCP/IP"
+		}
+		out.WriteString(text[:m[3]])
+		out.WriteString(strings.Replace(strings.TrimSpace(strings.ReplaceAll(gap, "/", "")), " ", "", -1) + sep)
+		text = text[m[4]:] // the right word may have a slash after it too
+	}
+}
+
+func isNumber(s string) bool {
+	return !strings.ContainsFunc(s, func(r rune) bool { return !unicode.IsDigit(r) })
+}
+
+func isUpper(s string) bool {
+	return !strings.ContainsFunc(s, func(r rune) bool { return !unicode.IsUpper(r) })
 }
 
 // indianNumber puts a grouped or plain integer into crore, lakh and thousand,

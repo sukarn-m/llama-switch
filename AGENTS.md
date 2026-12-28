@@ -264,14 +264,21 @@ in `~/.local/share/audiocpp/`, weights in `models/` there.
   maps every OpenAI voice name (`alloy`, ...) to it; other names get a 400.
 - **Speech input:** `speakable` strips Markdown, URLs down to the host,
   citation marks (`[3]`, Open WebUI's `[1#14]`, `¹`; not `[2023]`) and emoji, and spells out what
-  ZONOS3 misreads: Rs/₹ and lakh/crore grouping, dd.mm.yyyy, sq. ft. Text that
+  ZONOS3 misreads: Rs/₹ and lakh/crore grouping, dd.mm.yyyy, sq. ft., `#13` ("number 13") and `/` between words ("slash"). A
+  line that ends without punctuation gets a full stop, which makes the voice
+  pause 0.3-0.5 s after a heading; a bare line break makes almost none. Text that
   is only emoji is read by name ("thumbs up emoji"); text with nothing to say
   gives 0.2 s of silence, because the model makes noises for a bare ".".
+- **Short text babbles:** sent a heading or a few words alone, ZONOS3 went on
+  with gibberish in 40 of 100 tries. `pace_short_speech: true` on the model adds
+  a speaking rate (`shortSpeechRate`), which stopped it. Do not try to fix this
+  with temperature (0 still gave 20 of 100), guidance or the repetition penalty
+  (both worse). Test on many different phrases: eight looked perfect at 0.
 - **What Open WebUI sends:** it cleans and splits the text itself first
   (`getMessageContentParts` in its `src/lib/utils/index.ts`), so test with its
   output, not with raw Markdown. Its response splitting "Paragraphs" and "None"
-  delete the number from "## 1. Title" and "1. item"; "Punctuation" keeps it.
-  llama-switch cannot restore it.
+  delete the number from "## 1. Title" and "1. item"; "Punctuation" keeps it
+  but joins headings to the next sentence. llama-switch cannot restore either.
 - **Formats:** audio.cpp reads and writes only WAV, so ffmpeg converts. Speech
   comes back as mp3 (default), opus, aac, flac, wav or pcm, with `speed`
   0.25-4. Uploads may be anything in `audioDemuxers`, including video files;

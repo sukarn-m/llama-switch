@@ -116,6 +116,22 @@ func adaptTranscription(ctx context.Context, m *ModelConfig, boundary string, bo
 	return a, nil
 }
 
+// shortSpeechRate is the speaking rate, in bytes per second, for a short text,
+// or 0 to let the model choose. Of 100 one- to five-word texts ZONOS3 went on
+// with gibberish after 40; with a rate of 10, after none (2026-12-28). Longer
+// sentences do not need it and sound livelier without.
+func shortSpeechRate(text string) float64 {
+	switch n := len(text); {
+	case n <= 26:
+		return 10
+	case n <= 50:
+		return 12
+	case n <= 80:
+		return 13.5
+	}
+	return 0
+}
+
 func setResponse(resp *http.Response, contentType string, data []byte) {
 	resp.Body.Close()
 	resp.Body = io.NopCloser(bytes.NewReader(data))
@@ -189,6 +205,19 @@ func adaptSpeech(m *ModelConfig, contentType string, body []byte) (AdaptedReques
 			spoken, filters = ".", []string{"volume=0", "atrim=end=0.2"}
 		}
 		req["input"], _ = json.Marshal(spoken)
+		if rate := shortSpeechRate(spoken); m.PaceShortSpeech && rate > 0 {
+			options := map[string]json.RawMessage{}
+			if raw, ok := req["options"]; ok && json.Unmarshal(raw, &options) != nil {
+				return AdaptedRequest{}, errors.New("options must be an object")
+			}
+			if options == nil { // "options": null
+				options = map[string]json.RawMessage{}
+			}
+			if _, set := options["speaking_rate_bps"]; !set {
+				options["speaking_rate_bps"], _ = json.Marshal(rate)
+				req["options"], _ = json.Marshal(options)
+			}
+		}
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
