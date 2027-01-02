@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,6 +26,9 @@ type ServerConfig struct {
 	BackendPortStart     int    `yaml:"backend_port_start"`
 	BackendPortEnd       int    `yaml:"backend_port_end"`
 	MaxModels            int    `yaml:"max_models"`
+	// MaxModelsPerType limits the loaded models of one type (ModelType),
+	// inside MaxModels, e.g. {chat: 1, tts: 1, stt: 1}.
+	MaxModelsPerType map[string]int `yaml:"max_models_per_type"`
 	IdleTimeoutMinutes   int    `yaml:"idle_timeout_minutes"`
 	HealthTimeoutSeconds int    `yaml:"health_timeout_seconds"`
 	SweepIntervalSeconds int    `yaml:"sweep_interval_seconds"`
@@ -125,6 +129,9 @@ type ModelConfig struct {
 	// can tell speech models from chat models.
 	InputModality  []string `yaml:"input_modalities"`
 	OutputModality []string `yaml:"output_modalities"`
+	// Type is the kind of model (chat, tts, stt, embedding, ...) that
+	// server.max_models_per_type counts. Unset: see ModelType.
+	Type string `yaml:"type"`
 	// PaceShortSpeech gives a text-to-speech model a speaking rate for short
 	// texts. ZONOS3 often babbles on after a heading or a single word without.
 	PaceShortSpeech bool `yaml:"pace_short_speech,omitempty"`
@@ -153,6 +160,29 @@ func (m *ModelConfig) OutputModalities() []string {
 		return m.OutputModality
 	}
 	return []string{"text"}
+}
+
+// ModelType returns the kind of model: the configured type, else "tts" for one
+// that puts out audio, "stt" for one that takes audio and no text, and "chat"
+// for the rest.
+func (m *ModelConfig) ModelType() string {
+	switch {
+	case m.Type != "":
+		return m.Type
+	case slices.Contains(m.OutputModalities(), "audio"):
+		return "tts"
+	case slices.Contains(m.InputModalities(), "audio") && !slices.Contains(m.InputModalities(), "text"):
+		return "stt"
+	}
+	return "chat"
+}
+
+// displayName is the name clients use: Name, or the id without one.
+func (m *ModelConfig) displayName() string {
+	if m.Name != "" {
+		return m.Name
+	}
+	return m.ID
 }
 
 // ── Path & env expansion ─────────────────────
@@ -294,8 +324,8 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("server port %d overlaps with backend port range %d-%d",
 			c.Server.Port, c.Server.BackendPortStart, c.Server.BackendPortEnd)
 	}
-	if c.Server.MaxModels < 1 {
-		return fmt.Errorf("max_models must be at least 1, got %d", c.Server.MaxModels)
+	if err := c.limits().validate(); err != nil {
+		return err
 	}
 	for _, origin := range c.Server.CORSAllowOrigins {
 		origin = strings.TrimSpace(origin)
@@ -330,6 +360,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("duplicate model id: %s", m.ID)
 		}
 		seenID[m.ID] = true
+		if m.Type != "" && !modelTypeRE.MatchString(m.Type) {
+			return fmt.Errorf("model %s has invalid type %q (lower-case letters, digits, - and _)", m.ID, m.Type)
+		}
 
 		if _, ok := engines[m.engineName()]; !ok {
 			return fmt.Errorf("model %s has unknown engine %q (known: %s)", m.ID, m.Engine, engineNames())

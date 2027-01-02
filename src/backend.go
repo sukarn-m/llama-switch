@@ -62,6 +62,10 @@ type BackendManager struct {
 	draining        atomic.Bool   // when true, reject new load requests
 	profiling       atomic.Bool   // when true, profiling is in progress (prevents concurrent profiling)
 	skipAutoProfile atomic.Bool   // when true, startBackendLocked skips auto-profiling
+	limits          *Limits       // limits set at run time, nil for those of cfg; see limits.go
+	limitsFileMu    sync.Mutex    // held while the limits are written to the config file
+	stops           int           // backends that have exited so far
+	externalVRAM    []int         // MB per GPU held by other programs; see externalVRAMLocked
 	backendKey      string        // API key the backends require; auto-generated when not configured
 }
 
@@ -620,9 +624,13 @@ func (bm *BackendManager) nextSettleLocked() time.Time {
 // both reported "waiting for 1 loading model(s)", neither spawned, and
 // nothing signalled capacity again: the GPU sat empty until queue timeout.
 func (bm *BackendManager) ensureCapacityLocked(mc *ModelConfig) (err error) {
+	evicted := false // the lock was released with the reservation held
 	defer func() {
 		if err != nil {
 			delete(bm.reserved, mc.ID)
+			if evicted {
+				bm.signalCapacityLocked() // others may have been refused because of it
+			}
 		}
 	}()
 
@@ -649,10 +657,64 @@ func (bm *BackendManager) ensureCapacityLocked(mc *ModelConfig) (err error) {
 		return fmt.Errorf("waiting for %d model(s) to finish unloading", bm.stopping)
 	}
 
-	// VRAM comes before the count limit: making room for a model often
+	// The limit for the model's own type comes first: if it is reached, a
+	// model of that type has to go whatever else is loaded, and that often
+	// frees the VRAM too. The other way round, loading a second chat model
+	// could push out the speech models.
+recheck:
+	limits := bm.limitsLocked()
+	typ := mc.ModelType()
+	if limit := limits.PerType[typ]; limit > 0 {
+		sameType := func(id string) bool {
+			other := bm.cfg.FindModel(id)
+			return other != nil && other.ModelType() == typ
+		}
+		count := 1
+		for id := range bm.backends {
+			if sameType(id) {
+				count++
+			}
+		}
+		for id := range bm.reserved {
+			if _, up := bm.backends[id]; !up && id != mc.ID && sameType(id) {
+				count++
+			}
+		}
+		if count > limit {
+			bm.reserved[mc.ID] = true
+			reason := fmt.Sprintf("max_models_per_type (%s: %d) reached, making room for %s", typ, limit, mc.ID)
+			before := -1
+			victims := sameType
+			if stats, err := queryVRAM(bm.cfg.Backend.NvidiaSMI); err == nil {
+				before = stats.Used
+				// With several models of the type, one on a GPU that is
+				// short of memory makes room in both respects.
+				short := vramShortGPUs(stats.withPending(bm.pendingVRAMPerGPU(mc.ID)), mc,
+					bm.vramCache, bm.cfg.Backend.CommonArgs, bm.cfg.Backend.VRAMHeadroom)
+				if len(short) > 0 {
+					onShortGPU := bm.sharesGPU(short)
+					victims = func(id string) bool { return sameType(id) && onShortGPU(id) }
+				}
+			}
+			if bm.evictLRUOfLocked(victims, reason) != nil {
+				if err := bm.evictLRUOfLocked(sameType, reason); err != nil {
+					return fmt.Errorf("cannot make room for %s: %w", mc.ID, err)
+				}
+			}
+			evicted = true
+			// Without this the check below could still see the old model's
+			// VRAM and evict another one for it.
+			bm.waitVRAMReleaseLocked(before, func(now *VRAMStats) bool {
+				return vramFitsPerGPU(now.withPending(bm.pendingVRAMPerGPU(mc.ID)), mc,
+					bm.vramCache, bm.cfg.Backend.CommonArgs, bm.cfg.Backend.VRAMHeadroom)
+			})
+			goto recheck // the lock was released
+		}
+	}
+
+	// VRAM comes before the total count: making room for a model often
 	// frees a slot as well, and the other way round the slot could be taken
 	// from a model on another GPU for nothing.
-recheck:
 	// 1. VRAM limit: evict LRU until estimated VRAM fits on each target GPU.
 	// Only backends on a GPU that is short of memory are evicted.
 	// Account for VRAM that will be consumed by models that have been
@@ -699,6 +761,7 @@ recheck:
 			if err := bm.evictLRUOfLocked(onShortGPU, reason); err != nil {
 				return err
 			}
+			evicted = true
 			bm.waitVRAMReleaseLocked(raw.Used, func(now *VRAMStats) bool {
 				return vramFitsPerGPU(now.withPending(bm.pendingVRAMPerGPU(mc.ID)), mc,
 					bm.vramCache, bm.cfg.Backend.CommonArgs, headroom)
@@ -707,13 +770,14 @@ recheck:
 	}
 
 	// 2. Count limit: evict if loaded + reserved + this model would exceed MaxModels.
-	if len(bm.backends)+othersReserved()+1 > bm.cfg.Server.MaxModels {
+	if len(bm.backends)+othersReserved()+1 > limits.MaxModels {
 		bm.reserved[mc.ID] = true
 		reason := fmt.Sprintf("max_models (%d) reached, making room for %s",
-			bm.cfg.Server.MaxModels, mc.ID)
+			limits.MaxModels, mc.ID)
 		if err := bm.evictLRULocked(reason); err != nil {
 			return fmt.Errorf("cannot make room for %s: %w", mc.ID, err)
 		}
+		evicted = true
 		goto recheck // the lock was released: the VRAM picture may have changed
 	}
 
@@ -722,13 +786,19 @@ recheck:
 }
 
 // sharesGPU returns a filter for the backends that use any of the given GPUs
-// (nvidia-smi indices). It accepts every backend if gpus is nil, and any
-// backend whose GPUs are not known. Caller must hold bm.mu.
+// (nvidia-smi indices): those it names, else those it was measured on. It
+// accepts every backend if gpus is nil, and any backend whose GPUs are not
+// known. Caller must hold bm.mu.
 func (bm *BackendManager) sharesGPU(gpus []int) func(id string) bool {
 	return func(id string) bool {
 		mc := bm.cfg.FindModel(id)
-		if gpus == nil || mc == nil || len(mc.Devices) == 0 {
+		if gpus == nil || mc == nil {
 			return true
+		}
+		if len(mc.Devices) == 0 {
+			perGPU := vramEstimatePerGPU(bm.vramCache, mc, bm.cfg.Backend.CommonArgs)
+			return perGPU == nil || placedByServer(mc, perGPU) ||
+				slices.ContainsFunc(gpus, func(i int) bool { return i < len(perGPU) && perGPU[i] > 0 })
 		}
 		for _, dev := range mc.Devices {
 			if i := deviceNameToIndex(dev); i < 0 || slices.Contains(gpus, i) {
@@ -1124,6 +1194,7 @@ func (bm *BackendManager) stopLocked(id string, b *Backend, reason string) {
 		}
 		bm.mu.Lock()
 		bm.stopping--
+		bm.stops++
 	}
 	bm.portAlloc.release(b.Port)
 	bm.signalCapacityLocked()

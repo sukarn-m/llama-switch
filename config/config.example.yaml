@@ -8,6 +8,10 @@ server:
   backend_port_start: 8201
   backend_port_end: 8299
   max_models: 2
+  # Limits per model type, within max_models. Here one chat, one text-to-speech
+  # and one speech-to-text model can stay loaded side by side (VRAM permitting),
+  # and a second chat model replaces the first. Needs max_models: 3.
+  # max_models_per_type: {chat: 1, tts: 1, stt: 1}
   idle_timeout_minutes: 60
   health_timeout_seconds: 180
   sweep_interval_seconds: 15
@@ -76,6 +80,7 @@ models:
     path: "~/models/example-model.gguf"
     mmproj: "~/models/mmproj-F32.gguf"   # also makes /v1/models advertise image input
     # vision: true   # override image-input detection (e.g. for raw `args` models)
+    # type: chat     # what max_models_per_type counts it as; default: tts for audio output, stt for audio-only input, else chat
     # engine: llama-server   # default; "generic" (default with raw `args`) runs any HTTP server; "qengine" runs QEngine and "audiocpp" audio.cpp (speech), both from raw `args`
     context_size: 0   # 0 = let llama-server use the model's default context
     parallel: 2

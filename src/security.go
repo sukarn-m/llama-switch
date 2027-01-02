@@ -73,7 +73,7 @@ var defaultForwardPaths = []string{
 }
 
 // corsAllowMethods are the methods the proxy answers preflights for.
-const corsAllowMethods = "GET, POST, OPTIONS"
+const corsAllowMethods = "GET, POST, PUT, OPTIONS"
 
 // corsAllowHeaders are the request headers a browser client may send.
 const corsAllowHeaders = "Authorization, Content-Type, X-Api-Key"
