@@ -109,6 +109,14 @@ func (ps *ProxyServer) handle(w http.ResponseWriter, r *http.Request) {
 		ps.handleLoaded(w, r)
 		return
 	}
+	if r.URL.Path == "/admin/state" && r.Method == "GET" {
+		ps.handleAdminState(w, r)
+		return
+	}
+	if r.URL.Path == "/admin/limits" && r.Method == "PUT" {
+		ps.handleAdminLimits(w, r)
+		return
+	}
 	if r.URL.Path == "/admin/profile" && r.Method == "POST" {
 		ps.handleAdminProfile(w, r)
 		return
@@ -165,13 +173,13 @@ func (ps *ProxyServer) handleV1Models(w http.ResponseWriter, r *http.Request) {
 
 			"input_modalities":  m.InputModalities(),
 			"output_modalities": m.OutputModalities(),
+			"type":              m.ModelType(),
 		}
-		if m.ContextSize > 0 {
-			parallel := m.Parallel
-			if parallel == 0 {
-				parallel = 1
-			}
-			entry["context_length"] = m.ContextSize / parallel
+		if m.Parallel > 0 {
+			entry["parallel"] = m.Parallel // requests answered at the same time
+		}
+		if n := m.ContextPerSlot(); n > 0 {
+			entry["context_length"] = n
 		}
 		models = append(models, entry)
 	}
@@ -197,13 +205,13 @@ func (ps *ProxyServer) handleModels(w http.ResponseWriter, r *http.Request) {
 
 			"input_modalities":  m.InputModalities(),
 			"output_modalities": m.OutputModalities(),
+			"type":              m.ModelType(),
 		}
-		if m.ContextSize > 0 {
-			parallel := m.Parallel
-			if parallel == 0 {
-				parallel = 1
-			}
-			entry["context_length"] = m.ContextSize / parallel
+		if m.Parallel > 0 {
+			entry["parallel"] = m.Parallel // requests answered at the same time
+		}
+		if n := m.ContextPerSlot(); n > 0 {
+			entry["context_length"] = n
 		}
 		data = append(data, entry)
 	}

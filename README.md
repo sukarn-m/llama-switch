@@ -15,6 +15,8 @@ Client ──HTTP──▶ llama-switch (:8080)
                     ├─ GET  /models          → llama.cpp router-style model list
                     ├─ POST /models/load     → explicitly load a model
                     ├─ POST /models/unload   → eject a model from VRAM
+                    ├─ GET  /admin/state     → limits, GPUs, and what each model needs and does
+                    ├─ PUT  /admin/limits    → change the load limits
                     └─ POST /v1/chat/*        → proxy to the right backend
                          │
                     parse "model" from JSON body
@@ -63,6 +65,7 @@ Key settings:
 |---|---|
 | `server.host` / `server.port` | Proxy bind address |
 | `server.max_models` | Max simultaneously loaded models |
+| `server.max_models_per_type` | Max simultaneously loaded models of one type, e.g. `{chat: 1, tts: 1, stt: 1}` |
 | `server.idle_timeout_minutes` | Auto-unload after this many minutes idle |
 | `server.queue_max_depth` | Max requests queued when eviction blocked (default 64) |
 | `server.queue_timeout_seconds` | Max wait in capacity queue, seconds (default 600) |
@@ -93,8 +96,7 @@ WebUI's server) send no `Origin` header and are unaffected.
 
 **CSRF.** A state-changing request (`POST`, `PUT`, `DELETE`) that carries
 an `Origin` header from a browser is rejected unless that origin is
-allow-listed. This protects `/models/load`, `/models/unload` and
-`/admin/profile` against cross-site requests from a page the user happens
+allow-listed. This protects `/models/load`, `/models/unload` and `/admin/*` against cross-site requests from a page the user happens
 to have open.
 
 **Backend authentication.** The backends listen on loopback, but any local
@@ -184,6 +186,18 @@ curl -X POST http://localhost:8080/models/unload \
 ```bash
 # Query loaded models on a running server
 curl http://localhost:8080/v1/loaded
+
+# Everything a front end needs: limits, GPUs, and every model with its type, VRAM need and status
+curl http://localhost:8080/admin/state
+```
+
+### Change the load limits
+
+```bash
+# Keep one chat and one speech model at most; null removes a type's limit.
+# Saved in config.yaml as well (comments and layout are kept).
+curl -X PUT http://localhost:8080/admin/limits \
+  -d '{"max_models": 3, "max_models_per_type": {"chat": 1, "tts": 1, "stt": null}}'
 ```
 
 ## VRAM & scheduling
@@ -296,6 +310,8 @@ Clients send a standard chat completions request with an `image_url` and receive
 | `src/backend.go` | Backend process lifecycle, port allocation, health checks, LRU eviction, idle sweeper |
 | `src/proxy.go` | HTTP proxy server, model routing, streaming support, load/unload endpoints, model handler hook |
 | `src/chandra_handler.go` | Model handler for Chandra 2 OCR (HTML→markdown, Devanagari fixes, thinking stripping) |
+| `src/limits.go` | Load limits, in total and per model type, and saving them to `config.yaml` |
+| `src/state.go` | `GET /admin/state` and `PUT /admin/limits` |
 | `src/vram.go` | `nvidia-smi` querying, VRAM cache, per-GPU admission control |
 | `src/logger.go` | Thin stdout logger |
 | `src/*_test.go` | Unit and integration tests |

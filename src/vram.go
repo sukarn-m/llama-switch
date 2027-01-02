@@ -232,8 +232,16 @@ func vramShortGPUs(stats *VRAMStats, mc *ModelConfig, cache VRAMCache, commonArg
 	short := []int{}
 	// Map device names (CUDA0, CUDA1, ...) to nvidia-smi GPU indices.
 	// nvidia-smi lists GPUs in index order; CUDA0 = index 0, etc.
+	gpus := make([]int, 0, len(perGPU))
 	for _, devName := range mc.Devices {
-		gpuIdx := deviceNameToIndex(devName)
+		gpus = append(gpus, deviceNameToIndex(devName))
+	}
+	if len(mc.Devices) == 0 { // it may use any GPU: check where it was measured
+		for i := range perGPU {
+			gpus = append(gpus, i)
+		}
+	}
+	for _, gpuIdx := range gpus {
 		if gpuIdx < 0 || gpuIdx >= len(stats.GPUs) {
 			continue // can't map, skip this GPU
 		}

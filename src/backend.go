@@ -62,6 +62,9 @@ type BackendManager struct {
 	draining        atomic.Bool   // when true, reject new load requests
 	profiling       atomic.Bool   // when true, profiling is in progress (prevents concurrent profiling)
 	skipAutoProfile atomic.Bool   // when true, startBackendLocked skips auto-profiling
+	limits          *Limits       // limits set at run time, nil for those of cfg; see limits.go
+	limitsFileMu    sync.Mutex    // held while the limits are written to the config file
+	externalVRAM    []int         // MB per GPU held by other programs; see externalVRAMLocked
 	backendKey      string        // API key the backends require; auto-generated when not configured
 }
 
@@ -649,10 +652,52 @@ func (bm *BackendManager) ensureCapacityLocked(mc *ModelConfig) (err error) {
 		return fmt.Errorf("waiting for %d model(s) to finish unloading", bm.stopping)
 	}
 
-	// VRAM comes before the count limit: making room for a model often
+	// The limit for the model's own type comes first: if it is reached, a
+	// model of that type has to go whatever else is loaded, and that often
+	// frees the VRAM too. The other way round, loading a second chat model
+	// could push out the speech models.
+recheck:
+	limits := bm.limitsLocked()
+	typ := mc.ModelType()
+	if limit := limits.PerType[typ]; limit > 0 {
+		sameType := func(id string) bool {
+			other := bm.cfg.FindModel(id)
+			return other != nil && other.ModelType() == typ
+		}
+		count := 1
+		for id := range bm.backends {
+			if sameType(id) {
+				count++
+			}
+		}
+		for id := range bm.reserved {
+			if _, up := bm.backends[id]; !up && id != mc.ID && sameType(id) {
+				count++
+			}
+		}
+		if count > limit {
+			bm.reserved[mc.ID] = true
+			reason := fmt.Sprintf("max_models_per_type (%s: %d) reached, making room for %s", typ, limit, mc.ID)
+			before := -1
+			if stats, err := queryVRAM(bm.cfg.Backend.NvidiaSMI); err == nil {
+				before = stats.Used
+			}
+			if err := bm.evictLRUOfLocked(sameType, reason); err != nil {
+				return fmt.Errorf("cannot make room for %s: %w", mc.ID, err)
+			}
+			// Without this the check below could still see the old model's
+			// VRAM and evict another one for it.
+			bm.waitVRAMReleaseLocked(before, func(now *VRAMStats) bool {
+				return vramFitsPerGPU(now.withPending(bm.pendingVRAMPerGPU(mc.ID)), mc,
+					bm.vramCache, bm.cfg.Backend.CommonArgs, bm.cfg.Backend.VRAMHeadroom)
+			})
+			goto recheck // the lock was released
+		}
+	}
+
+	// VRAM comes before the total count: making room for a model often
 	// frees a slot as well, and the other way round the slot could be taken
 	// from a model on another GPU for nothing.
-recheck:
 	// 1. VRAM limit: evict LRU until estimated VRAM fits on each target GPU.
 	// Only backends on a GPU that is short of memory are evicted.
 	// Account for VRAM that will be consumed by models that have been
@@ -707,10 +752,10 @@ recheck:
 	}
 
 	// 2. Count limit: evict if loaded + reserved + this model would exceed MaxModels.
-	if len(bm.backends)+othersReserved()+1 > bm.cfg.Server.MaxModels {
+	if len(bm.backends)+othersReserved()+1 > limits.MaxModels {
 		bm.reserved[mc.ID] = true
 		reason := fmt.Sprintf("max_models (%d) reached, making room for %s",
-			bm.cfg.Server.MaxModels, mc.ID)
+			limits.MaxModels, mc.ID)
 		if err := bm.evictLRULocked(reason); err != nil {
 			return fmt.Errorf("cannot make room for %s: %w", mc.ID, err)
 		}

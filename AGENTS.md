@@ -29,6 +29,8 @@ The repo is split into `src/`, `config/` and `bin/`, plus a `tools/ctxtest/` tes
 | `src/promptprogress.go` | Prompt-progress keepalive: adds `return_progress` to streamed chat requests and rewrites llama-server's progress chunks (see [Prompt-progress keepalive](#prompt-progress-keepalive)). |
 | `src/proxy.go` | `ProxyServer` — the client-facing HTTP server. Routing, model extraction from request body, streaming/non-streaming forwarding, hop-by-hop header stripping. Also contains the model handler hook (`forwardWithHandler`) and `forceNonStream` helper for models that need response post-processing. |
 | `src/chandra_handler.go` | **Model handler module** for Chandra 2 OCR. Implements the `ModelHandler` interface: intercepts backend responses, extracts HTML from `content`/`reasoning_content`, converts to markdown, fixes Devanagari conjunct errors, strips chain-of-thought. Self-contained — can be removed cleanly (see [Model handlers](#model-handlers)). |
+| `src/limits.go` | How many models may be loaded at once, in total and per model type: `Limits`, `LimitsChange`, `SetLimits` and the line-wise edit of `config.yaml` (`editLimits`, `setServerKey`) that keeps its comments and layout. |
+| `src/state.go` | `GET /admin/state` and `PUT /admin/limits`: the live state a front end (sai-portal) routes and draws from (`GatewayState`, `configHash`). |
 | `src/vram.go` | `nvidia-smi` VRAM querying, `VRAMCache` JSON sidecar load/save, per-GPU VRAM estimation and admission control (`vramFitsPerGPU`, `vramEstimatePerGPU`, `computePerGPUDelta`, `deviceNameToIndex`, `modelFileSizeMB`, `validateVRAMMeasurement`). |
 | `src/jsonscan.go` | `scanRequest`: one fast pass over a request body for `model`, `stream` and `return_progress`; falls back to `encoding/json` on any doubt. Fuzzed against it by `FuzzScanRequest`. |
 | `src/logger.go` | `CondLogger` — thin `Printf` wrapper over stdout. |
@@ -53,6 +55,8 @@ Client ──HTTP──▶ ProxyServer (:8080)
                    ├─ GET  /models          → llama.cpp router model list (with status)
                    ├─ POST /models/load     → explicitly load a model {"model":"id"}
                    ├─ POST /models/unload   → explicitly unload {"model":"id"} (Open WebUI "Eject")
+                   ├─ GET  /admin/state     → limits, GPUs, every model with type, VRAM need and status
+                   ├─ PUT  /admin/limits    → change the load limits, also in config.yaml
                    ├─ GET  /v1/loaded       → loaded models only, with engine, in_flight, idle_seconds
                    ├─ POST /admin/profile   → profile VRAM via running service (SSE stream)
                    └─ everything else       → handleProxy
@@ -456,12 +460,24 @@ any model whose config changed.
 
 ## Configuration reference (`config/config.yaml`)
 
-- `server`: `host`, `port`, `backend_port_start/end`, `max_models`, `idle_timeout_minutes`, `health_timeout_seconds`, `sweep_interval_seconds`, `stream_prompt_progress` (default true; see [Prompt-progress keepalive](#prompt-progress-keepalive)).
+- `server`: `host`, `port`, `backend_port_start/end`, `max_models`, `max_models_per_type` (see [Load limits](#load-limits)), `idle_timeout_minutes`, `health_timeout_seconds`, `sweep_interval_seconds`, `stream_prompt_progress` (default true; see [Prompt-progress keepalive](#prompt-progress-keepalive)).
 - `backend`: `binary` (path to `llama-server`), `env` (notably `LD_LIBRARY_PATH` for CUDA libs), `common_args` (flags prepended to every model invocation), `workdir`, `nvidia_smi`, `vram_headroom` (MB to keep free per GPU), `ctx_checkpoints` (global default for `--ctx-checkpoints`), `cache_ram` (global default for `--cache-ram`, in MiB).
-- `models`: list of `ModelConfig`. Lookup by `id` or `name` (`FindModel` matches `id` exactly, `name` case-insensitively). Each builds its command line via `ModelConfig.BuildArgs`, which uses raw `args` or asks the model's engine. Supports `mmproj` (multimodal), `tensor_split`, `ctx_checkpoints`, `cache_ram`, and freeform `extra_args`. A flag set in a model's `extra_args` replaces the same flag (and its values) from `backend.common_args` rather than being passed twice (`dropOverriddenArgs`; the VRAM-cache snapshot still records the two lists separately). Optional per-model override fields (`engine`, `binary`, `args`, `health_path`, `env`) allow running non-llama-server backends — see [Per-model runtime override](#per-model-runtime-override). Both model lists (`/v1/models`, `/models`) emit `input_modalities` via `ModelConfig.InputModalities()`: `["text","image"]` when `mmproj` is set, else `["text"]`; audio models set `input_modalities`/`output_modalities` themselves; the optional `vision` bool overrides this (needed for raw-`args` models, whose projector llama-switch can't see). Clients such as sai-portal sync vision capability from it.
+- `models`: list of `ModelConfig`. Lookup by `id` or `name` (`FindModel` matches `id` exactly, `name` case-insensitively). Each builds its command line via `ModelConfig.BuildArgs`, which uses raw `args` or asks the model's engine. Supports `mmproj` (multimodal), `tensor_split`, `ctx_checkpoints`, `cache_ram`, and freeform `extra_args`. A flag set in a model's `extra_args` replaces the same flag (and its values) from `backend.common_args` rather than being passed twice (`dropOverriddenArgs`; the VRAM-cache snapshot still records the two lists separately). Optional per-model override fields (`engine`, `binary`, `args`, `health_path`, `env`) allow running non-llama-server backends — see [Per-model runtime override](#per-model-runtime-override). Both model lists (`/v1/models`, `/models`) emit `input_modalities` via `ModelConfig.InputModalities()`: `["text","image"]` when `mmproj` is set, else `["text"]`; audio models set `input_modalities`/`output_modalities` themselves; the optional `vision` bool overrides this (needed for raw-`args` models, whose projector llama-switch can't see). Clients such as sai-portal sync vision capability from it. `type` names the kind of model (`chat`, `tts`, `stt`, …) the per-type limit counts; without it, `ModelConfig.ModelType()` takes `tts` for audio output, `stt` for audio input without text, else `chat`. Both lists also carry `type` and, when set, `parallel`.
 - Path expansion: `~`, `~/...`, and `$VAR` are expanded in config values (`expand()`), including colon-separated `LD_LIBRARY_PATH`-style lists.
 
 **Defaults applied when fields are zero/empty:** `backend_port_start=8201`, `backend_port_end=8299`, `max_models=2`, `idle_timeout_minutes=60`, `health_timeout_seconds=180`, `sweep_interval_seconds=15`, `queue_max_depth=64`, `queue_timeout_seconds=600`, `profile_drain_seconds=60`, `shutdown_drain_seconds=120`, `nvidia_smi="nvidia-smi"`. Validation rejects `server.port` overlapping the backend port range.
+
+### Load limits
+
+`max_models` bounds all loaded models together and `max_models_per_type` the models of one type, e.g. `{chat: 1, tts: 1, stt: 1}`; a type without an entry is bounded by `max_models` alone.
+VRAM still has the last word: a chat model that leaves no room for speech evicts it, whatever the limits allow.
+
+`PUT /admin/limits` takes `{"max_models": 3, "max_models_per_type": {"chat": 1, "tts": null}}`: what is left out keeps its value, `null` removes a type's limit.
+It is laid over what `config.yaml` says at that moment, written there, and then applied, so a limit edited by hand since the start is kept and comes into force with it.
+Every other setting is read at the start only: restart after editing the file.
+
+`GET /admin/state` carries `config_hash`, which changes with the limits and the published model settings and with nothing else; sai-portal syncs its catalog when it sees a new one.
+The state must not carry paths, command lines or environment values.
 
 ## Commands
 
@@ -501,7 +517,7 @@ journalctl --user -u llama-switch -f
 - **Comment style:** section dividers use `// ── Name ──────` banners; exported functions carry doc comments; `Caller must hold <mu>` notes annotate lock contracts — respect these when editing.
 - **Locking:** `BackendManager.mu` guards the `backends` map and port allocator interactions during lifecycle. Methods suffixed `Locked` require the caller to hold the lock (e.g. `startBackendLocked`, `stopLocked`, `ensureCapacityLocked`, `evictLRULocked`). Preserve the double-checked-locking pattern in `EnsureLoaded` (RLock fast path → Lock slow path).
 - **Process output** from each backend is piped through `logPipe` and printed to stdout with a `[model-id]` prefix — keep this; it's how service logs are read.
-- **Unload reasons are logged.** Every unload goes through `stopLocked(id, b, reason)`, which logs `[model-id] unloading: <reason>` (idle timeout, LRU eviction for `max_models` or VRAM with the model being admitted and free VRAM per GPU, `/models/unload` with the client address, profiling, health-check failure, shutdown). `evictLRULocked` and `StopModel` take a reason too; pass a specific one when adding a new unload path.
+- **Unload reasons are logged.** Every unload goes through `stopLocked(id, b, reason)`, which logs `[model-id] unloading: <reason>` (idle timeout, LRU eviction for `max_models`, `max_models_per_type` or VRAM with the model being admitted and free VRAM per GPU, `/models/unload` with the client address, profiling, health-check failure, shutdown). `evictLRULocked` and `StopModel` take a reason too; pass a specific one when adding a new unload path.
 - **Streaming detection** in `forward()` keys off the backend response's `Content-Type`: SSE responses (`text/event-stream`) are forwarded event-by-event via `streamSSE` (flush after each `\n\n`-delimited event); all other responses use a plain `io.Copy`. `streamSSE` takes an optional `StreamRewriter` from the engine (nil = byte-for-byte passthrough).
 - **Errors during backend start** (port alloc fail, binary missing, health timeout) must release the port and clean up — mirror the cleanup in `startBackendLocked`.
 - **Config is authoritative.** `config/config.yaml` reflects a real deployment with specific GGUF paths, GPU topology, and a bind address. Treat it as live configuration, not an example template.
@@ -515,7 +531,7 @@ journalctl --user -u llama-switch -f
 - **Add a new HTTP endpoint:** add a path branch in `ProxyServer.handle` (`src/proxy.go`) and a `handleXxx` method. Management/model-list endpoints return JSON; proxying goes through `handleProxy` → `forward`.
 - **Add a model handler:** implement the `ModelHandler` interface in a new `*_handler.go` file under `src/`, register it in `NewModelHandler()` (currently in `src/chandra_handler.go`). The handler intercepts responses in `forwardWithHandler`.
 - **Remove a model handler:** delete its `*_handler.go` and `*_handler_test.go` files from `src/`, remove the registration line in `NewModelHandler()`. The generic infrastructure in `src/proxy.go` can stay.
-- **Change eviction policy:** `ensureCapacityLocked`, `evictLRULocked` and `evictLRUOfLocked` in `src/backend.go`. For VRAM, only backends on a GPU that is short are evicted; `max_models` applies afterwards to any backend. LRU is based on `Backend.lastReq`, updated via `Touch()` on every proxied request.
+- **Change eviction policy:** `ensureCapacityLocked`, `evictLRULocked` and `evictLRUOfLocked` in `src/backend.go`. The limit for the model's own type comes first and evicts only that type, so a second chat model replaces the first and leaves the speech models alone. For VRAM, only backends on a GPU that is short are evicted; `max_models` applies last, to any backend. LRU is based on `Backend.lastReq`, updated via `Touch()` on every proxied request.
 - **Change CLI surface:** `src/main.go` `switch cmd` block + `usageText`. `parseConfigArg` handles config-path discovery.
 - **Rebuild after edits:** `go build -o bin/llama-switch ./src` (replaces `bin/llama-switch`); restart the systemd unit if running as a service.
 - **After an engine change:** `config.yaml` is read only at startup, so restart the `llama-switch` unit to apply a new `backend.binary` or `backend.env`. Then re-measure VRAM with `./bin/llama-switch profile --force` (the plain `profile` command reuses cached measurements from `config/vram-cache.json`, which are engine specific).
@@ -524,7 +540,7 @@ journalctl --user -u llama-switch -f
 
 - `ReadTimeout`/`WriteTimeout` on the proxy server are intentionally `0` to allow long-lived streaming requests — do not set finite timeouts without accounting for streaming.
 - `backend.vram_headroom` is the free VRAM (MB) admission control keeps per GPU index, for the desktop and other programs. Default `[1024]` (GPU 0 only). Put the largest value on the card that drives the display. The aggregate fallback adds the values up.
-- Per-GPU admission control (`vramFitsPerGPU` in `src/vram.go`) checks each GPU the model targets individually. If per-GPU profile data is unavailable (legacy cache entries without `gpu_vram`), it falls back to the aggregate VRAM check. Keep this fallback intact.
+- Per-GPU admission control (`vramFitsPerGPU` in `src/vram.go`) checks each GPU the model targets individually (every GPU it was measured on, for a model without `devices`). If per-GPU profile data is unavailable (legacy cache entries without `gpu_vram`), it falls back to the aggregate VRAM check. Keep this fallback intact.
 - VRAM measurements are validated during profiling (`validateVRAMMeasurement` in `src/vram.go`): rejected if below 256 MB or below the engine's minimum (`Engine.MinVRAMMB`: the model file size, where known). Both the `profile` command and auto-profiling during `serve` enforce this. Rejected measurements are not cached.
 - `waitHealth` polls every 200 ms; large models may take close to `health_timeout_seconds` (default 180 s) to become ready. The proxy returns `503` with `Retry-After: 30` if a model fails to load.
 - `nvidia-smi` is required for VRAM-aware scheduling; if it is unavailable, `ensureCapacityLocked` falls through optimistically (loads without VRAM checks) — keep this fallback intact.

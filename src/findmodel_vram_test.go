@@ -203,6 +203,22 @@ func TestVRAMFitsPerGPUWithNoPerGPUDataTooSmall(t *testing.T) {
 	}
 }
 
+// A model that names no devices may use any GPU, so each GPU it was measured
+// on is checked.
+func TestVRAMFitsPerGPUWithoutDevices(t *testing.T) {
+	mc := &ModelConfig{ID: "model-1", Path: "/models/m1.gguf"}
+	cache := VRAMCache{"model-1": {Vram: 9000, GPUVRAM: []int{8000, 1000}, Config: mc.Snapshot(nil)}}
+	for _, tc := range []struct {
+		free int
+		fits bool
+	}{{9024, true}, {9023, false}} {
+		stats := &VRAMStats{GPUs: []GPUInfo{{Total: 24000, Free: tc.free}, {Total: 12000, Free: 12000}}}
+		if got := vramFitsPerGPU(stats, mc, cache, nil, []int{1024}); got != tc.fits {
+			t.Errorf("%d MB free on GPU 0: fits = %v", tc.free, got)
+		}
+	}
+}
+
 func TestVRAMFitsPerGPUUnknownVRAM(t *testing.T) {
 	// No cache entry at all → proceed optimistically
 	mc := &ModelConfig{ID: "model-1", Path: "/models/m1.gguf"}
