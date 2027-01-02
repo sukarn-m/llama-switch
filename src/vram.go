@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -173,16 +174,65 @@ func SaveVRAMCache(path string, cache VRAMCache) error {
 func estimateVRAM(cache VRAMCache, mc *ModelConfig, commonArgs []string) (total int, perGPU []int) {
 	if entry, ok := cache[mc.ID]; ok && entry.Vram > 0 {
 		if entry.Config.Equal(mc.Snapshot(commonArgs)) {
-			return entry.Vram, entry.GPUVRAM
+			return entry.Vram, modelShares(mc, entry)
 		}
 		if mc.Path != "" && entry.Config.Path == mc.Path {
 			if sliceEqual(entry.Config.Devices, mc.Devices) && entry.Config.TensorSplit == mc.TensorSplit {
-				return entry.Vram, entry.GPUVRAM
+				return entry.Vram, modelShares(mc, entry)
 			}
 			return entry.Vram, nil // laid out differently: only the total carries over
 		}
 	}
 	return mc.engine().MinVRAMMB(mc), nil
+}
+
+// shareNoiseMB is how much a GPU's usage may move by itself during a
+// measurement, e.g. by a desktop.
+const shareNoiseMB = 64
+
+// modelShares returns the measured VRAM per GPU without what is not the
+// model's: another program's noise, and GPUs the model does not name. It is
+// nil when the breakdown cannot be right: older measurements recorded the
+// whole usage of a GPU the model did not touch.
+func modelShares(mc *ModelConfig, entry CacheEntry) []int {
+	shares := slices.Clone(entry.GPUVRAM)
+	named := make([]bool, len(shares))
+	for _, dev := range mc.Devices {
+		i := deviceNameToIndex(dev)
+		if i < 0 {
+			return shares // it is not known which GPU that is
+		}
+		if i < len(named) {
+			named[i] = true
+		}
+	}
+	sum := 0
+	for i := range shares {
+		if shares[i] < shareNoiseMB || (len(mc.Devices) > 0 && !named[i]) {
+			shares[i] = 0
+		}
+		sum += shares[i]
+	}
+	if sum == 0 || (len(mc.Devices) == 0 && sum > entry.Vram+shareNoiseMB) {
+		return nil
+	}
+	return shares
+}
+
+// placedByServer reports whether the model's server divides it over several
+// GPUs by their free memory when it starts, so that the measured division
+// says nothing about the next load.
+func placedByServer(mc *ModelConfig, perGPU []int) bool {
+	if len(mc.Devices) > 0 || mc.TensorSplit != "" {
+		return false
+	}
+	used := 0
+	for _, mb := range perGPU {
+		if mb > 0 {
+			used++
+		}
+	}
+	return used > 1
 }
 
 // vramEstimate returns the total part of estimateVRAM.
@@ -208,8 +258,9 @@ func vramEstimatePerGPU(cache VRAMCache, mc *ModelConfig, commonArgs []string) [
 // and compute buffers (it is taken after the model is healthy).
 // If per-GPU profile data is unavailable, falls back to the aggregate check.
 func vramFitsPerGPU(stats *VRAMStats, mc *ModelConfig, cache VRAMCache, commonArgs []string, headroom []int) bool {
-	if vramEstimatePerGPU(cache, mc, commonArgs) == nil {
-		// No per-GPU data: fall back to aggregate check
+	short := vramShortGPUs(stats, mc, cache, commonArgs, headroom)
+	if short == nil {
+		// Not known per GPU: fall back to aggregate check
 		needed := vramEstimate(cache, mc, commonArgs)
 		if needed == 0 {
 			return true // unknown VRAM, proceed optimistically
@@ -219,14 +270,14 @@ func vramFitsPerGPU(stats *VRAMStats, mc *ModelConfig, cache VRAMCache, commonAr
 		}
 		return stats.Free >= needed
 	}
-	return len(vramShortGPUs(stats, mc, cache, commonArgs, headroom)) == 0
+	return len(short) == 0
 }
 
 // vramShortGPUs lists the GPUs (nvidia-smi indices) that lack the free VRAM
 // vramFitsPerGPU asks for. nil means the per-GPU need is not known.
 func vramShortGPUs(stats *VRAMStats, mc *ModelConfig, cache VRAMCache, commonArgs []string, headroom []int) []int {
 	perGPU := vramEstimatePerGPU(cache, mc, commonArgs)
-	if perGPU == nil {
+	if perGPU == nil || placedByServer(mc, perGPU) {
 		return nil
 	}
 	short := []int{}
@@ -278,7 +329,8 @@ func deviceNameToIndex(name string) int {
 
 // computePerGPUDelta returns the per-GPU VRAM delta (in MB) between
 // two VRAMStats snapshots. The result is indexed by nvidia-smi GPU
-// index. If before is nil, after.Used per GPU is returned directly.
+// index, 0 where usage did not rise. If before is nil, after.Used per GPU is
+// returned directly.
 func computePerGPUDelta(before, after *VRAMStats) []int {
 	if after == nil || len(after.GPUs) == 0 {
 		return nil
@@ -286,12 +338,7 @@ func computePerGPUDelta(before, after *VRAMStats) []int {
 	result := make([]int, len(after.GPUs))
 	for i, gpu := range after.GPUs {
 		if before != nil && i < len(before.GPUs) {
-			delta := gpu.Used - before.GPUs[i].Used
-			if delta > 0 {
-				result[i] = delta
-			} else {
-				result[i] = gpu.Used
-			}
+			result[i] = max(0, gpu.Used-before.GPUs[i].Used)
 		} else {
 			result[i] = gpu.Used
 		}

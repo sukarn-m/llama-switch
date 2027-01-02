@@ -474,6 +474,7 @@ VRAM still has the last word: a chat model that leaves no room for speech evicts
 
 `PUT /admin/limits` takes `{"max_models": 3, "max_models_per_type": {"chat": 1, "tts": null}}`: what is left out keeps its value, `null` removes a type's limit.
 It is laid over what `config.yaml` says at that moment, written there, and then applied, so a limit edited by hand since the start is kept and comes into force with it.
+The edit keeps the file's comments and layout, and refuses a file it cannot edit that way.
 Every other setting is read at the start only: restart after editing the file.
 
 `GET /admin/state` carries `config_hash`, which changes with the limits and the published model settings and with nothing else; sai-portal syncs its catalog when it sees a new one.
@@ -540,7 +541,7 @@ journalctl --user -u llama-switch -f
 
 - `ReadTimeout`/`WriteTimeout` on the proxy server are intentionally `0` to allow long-lived streaming requests — do not set finite timeouts without accounting for streaming.
 - `backend.vram_headroom` is the free VRAM (MB) admission control keeps per GPU index, for the desktop and other programs. Default `[1024]` (GPU 0 only). Put the largest value on the card that drives the display. The aggregate fallback adds the values up.
-- Per-GPU admission control (`vramFitsPerGPU` in `src/vram.go`) checks each GPU the model targets individually (every GPU it was measured on, for a model without `devices`). If per-GPU profile data is unavailable (legacy cache entries without `gpu_vram`), it falls back to the aggregate VRAM check. Keep this fallback intact.
+- Per-GPU admission control (`vramFitsPerGPU` in `src/vram.go`) checks each GPU the model targets individually (for a model without `devices`, the GPU it was measured on; one that was spread over several GPUs without a `tensor_split` is divided anew at each start, so only its total is checked). If per-GPU profile data is unavailable (legacy cache entries without `gpu_vram`), it falls back to the aggregate VRAM check. Keep this fallback intact.
 - VRAM measurements are validated during profiling (`validateVRAMMeasurement` in `src/vram.go`): rejected if below 256 MB or below the engine's minimum (`Engine.MinVRAMMB`: the model file size, where known). Both the `profile` command and auto-profiling during `serve` enforce this. Rejected measurements are not cached.
 - `waitHealth` polls every 200 ms; large models may take close to `health_timeout_seconds` (default 180 s) to become ready. The proxy returns `503` with `Retry-After: 30` if a model fails to load.
 - `nvidia-smi` is required for VRAM-aware scheduling; if it is unavailable, `ensureCapacityLocked` falls through optimistically (loads without VRAM checks) — keep this fallback intact.

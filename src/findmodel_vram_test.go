@@ -203,11 +203,10 @@ func TestVRAMFitsPerGPUWithNoPerGPUDataTooSmall(t *testing.T) {
 	}
 }
 
-// A model that names no devices may use any GPU, so each GPU it was measured
-// on is checked.
+// A model that names no devices is checked on the GPU it was measured on.
 func TestVRAMFitsPerGPUWithoutDevices(t *testing.T) {
 	mc := &ModelConfig{ID: "model-1", Path: "/models/m1.gguf"}
-	cache := VRAMCache{"model-1": {Vram: 9000, GPUVRAM: []int{8000, 1000}, Config: mc.Snapshot(nil)}}
+	cache := VRAMCache{"model-1": {Vram: 8000, GPUVRAM: []int{8000, 0}, Config: mc.Snapshot(nil)}}
 	for _, tc := range []struct {
 		free int
 		fits bool
@@ -366,8 +365,8 @@ func TestComputePerGPUDeltaWithBefore(t *testing.T) {
 		GPUs: []GPUInfo{{Used: 5000}, {Used: 2000}}, // GPU1 unchanged
 	}
 	got := computePerGPUDelta(before, after)
-	want := []int{4000, 2000} // GPU0: delta 4000, GPU1: delta 0 → fallback to used
-	if len(got) != 2 || got[0] != 4000 || got[1] != 2000 {
+	want := []int{4000, 0} // what GPU1 held before is not the model's
+	if len(got) != 2 || got[0] != 4000 || got[1] != 0 {
 		t.Errorf("got %v, want %v", got, want)
 	}
 }
@@ -399,8 +398,7 @@ func TestComputePerGPUDeltaEmptyAfter(t *testing.T) {
 }
 
 func TestComputePerGPUDeltaNegativeDelta(t *testing.T) {
-	// If after.Used < before.Used (VRAM freed), delta is negative,
-	// which means fallback to after.Used
+	// What a GPU still holds after its usage fell is not the model's.
 	before := &VRAMStats{
 		GPUs: []GPUInfo{{Used: 8000}},
 	}
@@ -408,8 +406,8 @@ func TestComputePerGPUDeltaNegativeDelta(t *testing.T) {
 		GPUs: []GPUInfo{{Used: 3000}},
 	}
 	got := computePerGPUDelta(before, after)
-	if len(got) != 1 || got[0] != 3000 {
-		t.Errorf("got %v, want [3000] (fallback to used when delta negative)", got)
+	if len(got) != 1 || got[0] != 0 {
+		t.Errorf("got %v, want [0]", got)
 	}
 }
 

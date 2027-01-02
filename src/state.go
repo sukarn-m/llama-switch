@@ -67,6 +67,9 @@ func (m *ModelConfig) ContextPerSlot() int {
 
 // State collects the live state. nvidia-smi is run without holding bm.mu.
 func (bm *BackendManager) State() GatewayState {
+	bm.mu.RLock()
+	starts, stops := bm.starts, bm.stops
+	bm.mu.RUnlock()
 	stats, _ := queryVRAM(bm.cfg.Backend.NvidiaSMI) // nil on error
 
 	bm.mu.Lock()
@@ -109,7 +112,7 @@ func (bm *BackendManager) State() GatewayState {
 	}
 
 	if stats != nil {
-		external := bm.externalVRAMLocked(stats)
+		external := bm.externalVRAMLocked(stats, starts == bm.starts && stops == bm.stops)
 		for i, g := range stats.GPUs {
 			headroom := 0
 			if i < len(bm.cfg.Backend.VRAMHeadroom) {
@@ -131,18 +134,7 @@ func (bm *BackendManager) State() GatewayState {
 func (bm *BackendManager) publishedVRAM(mc *ModelConfig, gpuCount int) []int {
 	total, perGPU := estimateVRAM(bm.vramCache, mc, bm.cfg.Backend.CommonArgs)
 	if len(perGPU) > 0 {
-		// A GPU the model does not name is not checked by admission either
-		// (vramShortGPUs): what was measured there is not the model's.
-		out := make([]int, len(perGPU))
-		for _, dev := range mc.Devices {
-			if i := deviceNameToIndex(dev); i >= 0 && i < len(perGPU) {
-				out[i] = perGPU[i]
-			}
-		}
-		if len(mc.Devices) == 0 {
-			copy(out, perGPU)
-		}
-		return out
+		return perGPU
 	}
 	if total <= 0 {
 		return nil
@@ -162,32 +154,49 @@ func (bm *BackendManager) publishedVRAM(mc *ModelConfig, gpuCount int) []int {
 }
 
 // externalVRAMLocked returns the VRAM per GPU held by anything but our
-// backends. It can only be told apart while no model is coming or going, so
-// the last such reading is reported during a switch. Caller must hold bm.mu.
-func (bm *BackendManager) externalVRAMLocked(stats *VRAMStats) []int {
-	settled := len(bm.reserved) == 0 && bm.stopping == 0 && bm.nextSettleLocked().IsZero()
-	if settled || len(bm.externalVRAM) != len(stats.GPUs) {
-		external := make([]int, len(stats.GPUs))
-		for i, g := range stats.GPUs {
-			external[i] = g.Used
+// backends. It can only be told apart while no model is coming or going and
+// the need of every loaded one is known, so the last such reading is reported
+// otherwise. unmoved is whether no backend started or exited since stats were
+// read. Caller must hold bm.mu.
+func (bm *BackendManager) externalVRAMLocked(stats *VRAMStats, unmoved bool) []int {
+	external := make([]int, len(stats.GPUs))
+	for i, g := range stats.GPUs {
+		external[i] = g.Used
+	}
+	settled := unmoved && len(bm.reserved) == 0 && bm.stopping == 0 && bm.nextSettleLocked().IsZero()
+	subtract := func(id string) {
+		mc := bm.cfg.FindModel(id)
+		if mc == nil {
+			return
 		}
-		for id := range bm.backends {
-			mc := bm.cfg.FindModel(id)
-			if mc == nil {
-				continue
+		vram := bm.publishedVRAM(mc, len(stats.GPUs))
+		if vram == nil {
+			settled = false
+		}
+		for i, mb := range vram {
+			if i < len(external) {
+				external[i] -= mb
 			}
-			for i, mb := range bm.publishedVRAM(mc, len(stats.GPUs)) {
-				if i < len(external) {
-					external[i] -= mb
-				}
-			}
 		}
-		for i := range external {
-			external[i] = max(0, external[i])
+	}
+	for id := range bm.backends {
+		subtract(id)
+	}
+	for id := range bm.reserved {
+		if _, up := bm.backends[id]; !up {
+			subtract(id)
 		}
+	}
+	for i := range external {
+		external[i] = max(0, external[i])
+	}
+	if settled {
 		bm.externalVRAM = external
 	}
-	return bm.externalVRAM
+	if len(bm.externalVRAM) == len(external) {
+		return bm.externalVRAM
+	}
+	return external // no better reading yet
 }
 
 // configHash fingerprints the settings in a state, leaving out what changes
@@ -225,12 +234,18 @@ func (ps *ProxyServer) handleAdminLimits(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if err := ps.bm.SetLimits(c); err != nil {
-		code := http.StatusBadRequest
 		var save *limitsSaveError
-		if errors.As(err, &save) {
-			code = http.StatusInternalServerError
+		if !errors.As(err, &save) {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
 		}
-		writeJSONError(w, code, err.Error())
+		ps.bm.logger.Printf("limits not changed: %v", err)
+		// Other errors can quote the file or its path.
+		msg, reason := "config file not updated; see the llama-switch log", uneditable("")
+		if errors.As(err, &reason) {
+			msg = save.Error()
+		}
+		writeJSONError(w, http.StatusInternalServerError, msg)
 		return
 	}
 	ps.handleAdminState(w, r)

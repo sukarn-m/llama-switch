@@ -99,6 +99,9 @@ an `Origin` header from a browser is rejected unless that origin is
 allow-listed. This protects `/models/load`, `/models/unload` and `/admin/*` against cross-site requests from a page the user happens
 to have open.
 
+**Without `server.api_key`** anyone who can reach the port can use these routes too,
+and `PUT /admin/limits` changes `config.yaml` for good. Set a key if the network is shared.
+
 **Backend authentication.** The backends listen on loopback, but any local
 process could still reach them and bypass the proxy's routing and VRAM
 admission control. Each backend is therefore given an API key
