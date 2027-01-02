@@ -1,0 +1,12 @@
+[Unit]
+Description=Update the QEngine images when no QEngine model is in use
+After=network-online.target llama-switch.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# May wait for hours until QEngine is idle (oneshot units have no start timeout)
+ExecStart=%h/ai-files/software/llama-switch/tools/qengine-update.py
+# 75: registry or llama-switch not reachable
+RestartForceExitStatus=75
+RestartSec=15min

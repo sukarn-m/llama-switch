@@ -213,6 +213,8 @@ func TestHandleLoaded(t *testing.T) {
 	backends := map[string]*Backend{
 		"model-a": {ID: "model-a", Port: 9001},
 	}
+	backends["model-a"].setLastRequest(time.Now().Add(-20 * time.Minute))
+	backends["model-a"].InFlightAdd()
 	ps := newTestProxyServer(t, models, backends)
 
 	req := httptest.NewRequest("GET", "/v1/loaded", nil)
@@ -239,6 +241,13 @@ func TestHandleLoaded(t *testing.T) {
 	}
 	if entry["status"] != "loaded" {
 		t.Errorf("expected status 'loaded', got %v", entry["status"])
+	}
+	// tools/qengine-update.py decides from these when it may swap the image
+	if entry["engine"] != "llama-server" || entry["in_flight"] != 1.0 {
+		t.Errorf("expected engine llama-server with 1 in flight, got %v, %v", entry["engine"], entry["in_flight"])
+	}
+	if idle, _ := entry["idle_seconds"].(float64); idle < 1199 || idle > 1210 {
+		t.Errorf("expected about 1200 idle seconds, got %v", entry["idle_seconds"])
 	}
 }
 

@@ -124,17 +124,22 @@ func (ps *ProxyServer) handleHealth(w http.ResponseWriter, r *http.Request) {
 // handleLoaded returns just the loaded models (legacy endpoint).
 func (ps *ProxyServer) handleLoaded(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
-	loaded := ps.bm.LoadedModels()
+	loaded := ps.bm.LoadedBackends()
 	data := make([]map[string]any, 0, len(loaded))
-	for _, id := range loaded {
-		displayName := id
-		if mc := ps.cfg.FindModel(id); mc != nil {
-			displayName = mc.Name
+	for _, b := range loaded {
+		entry := map[string]any{
+			"id":        b.ID,
+			"status":    "loaded",
+			"in_flight": b.InFlight(),
 		}
-		data = append(data, map[string]any{
-			"id":     displayName,
-			"status": "loaded",
-		})
+		if mc := ps.cfg.FindModel(b.ID); mc != nil {
+			entry["id"] = mc.Name
+			entry["engine"] = mc.engine().Name()
+		}
+		if last := b.lastRequest(); !last.IsZero() {
+			entry["idle_seconds"] = int(time.Since(last).Seconds())
+		}
+		data = append(data, entry)
 	}
 	json.NewEncoder(w).Encode(map[string]any{
 		"object": "list",
@@ -403,6 +408,7 @@ func (ps *ProxyServer) handleProxy(w http.ResponseWriter, r *http.Request) {
 	// backend during the gap between loading and forwarding. handleProxy
 	// owns the decrement via defer.
 	defer func() {
+		backend.Touch() // idle time counts from the end of a request
 		backend.InFlightDone()
 		ps.bm.SignalCapacity()
 	}()

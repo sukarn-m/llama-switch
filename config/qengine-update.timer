@@ -1,0 +1,9 @@
+[Unit]
+Description=Daily QEngine update check
+
+[Timer]
+OnBootSec=10min
+OnUnitInactiveSec=24h
+
+[Install]
+WantedBy=timers.target

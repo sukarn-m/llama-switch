@@ -10,6 +10,23 @@
 defaults:
   tests: [bench, pp30k, stress, ocr, quiz]
 
+# Long batch, only with "suite.py MODEL --long": kvquality.py arguments. Kept
+# from the Qwen4 cache tests of 2026-12-29; keep them unchanged so new models can be
+# compared with those results. About 40 minutes for qwen4-35b, longer on slower
+# models. A model's own "long" replaces single entries; "long: false" means none.
+#
+#   register     look-alike deeds in 30k-230k-token registers, mostly without thinking
+#   reason       short prompts, long thinking: swaps, stamp duty, dates, ordering
+#   replay       returning conversations: how much of the prompt is read again
+#   agents       4 conversations at once, 185k tokens together
+#   agents-full  the same with 330k, more than one 262k KV pool holds
+long:
+  register: "register"
+  reason: "reason"
+  replay: "replay"
+  agents: "agents --tag fits"
+  agents-full: "agents --tag full --sizes 130000,90000,60000,50000"
+
 models:
   qwen4-35b: {}
   qwen-27b: {}
@@ -18,6 +35,8 @@ models:
     # Reasoning depth is a template kwarg (low/medium/high/xhigh, default
     # xhigh); keep the speed, stress and OCR runs short, let the quiz use the
     # template default.
+    # It always thinks, so the register needs --think (one seed: much slower).
+    long: {register: "register --think --seeds 1"}
     extra:
       bench: {chat_template_kwargs: {reasoning_effort: low}}
       pp30k: {chat_template_kwargs: {reasoning_effort: low}}
@@ -25,3 +44,4 @@ models:
       ocr: {chat_template_kwargs: {reasoning_effort: low}}
   chandra-ocr:
     tests: [ocr]
+    long: false

@@ -21,13 +21,14 @@ Restart the service when done: `systemctl --user start llama-switch`.
 
 | Script | What it does |
 |---|---|
-| `launch.py MODEL_ID [--drop a,b] [--binary PATH] [-- flags…]` | Builds the llama-server command for a config model the way `BuildArgs` does, applies your changes, starts it, waits for `/health`, prints idle free VRAM per GPU, and writes the run record `work/run.json` (model, binary, engine version, exact args, overrides). `--print` shows the command only; `--stop` kills the test server. Log: `work/<name>.log`. |
+| `launch.py MODEL_ID [--drop a,b] [--binary PATH] [-- flags…]` | Builds the llama-server command for a config model the way `BuildArgs` does, applies your changes, starts it, waits for `/health`, prints idle free VRAM per GPU, and writes the run record `work/run.json` (model, binary, engine version, exact args, overrides). QEngine models start in their container; change their settings with `--env K=V` instead of flags. `--print` shows the command only; `--stop` kills the test server. Log: `work/<name>.log`. |
 | `bench.py [runs] [json]` | Short-prompt generation speed (3 prompts × runs, thinking off) and draft acceptance. |
 | `needle.py TOKENS [json] [--image] [--tag T]` | Long-context stress + recall: 3 facts at 10/50/90% depth, optional image, minimum free VRAM per GPU during the request. `--fill 0.95` instead of TOKENS sizes the prompt to 95% of the server's context with its own tokenizer. |
 | `ocr.py [json]` | Transcribes a rendered Hindi sale-deed page (`work/ocr-deed.png`); character error rate and key fields found against the source text. |
 | `quiz.py [--samples N] [json]` | Six Indian-law / Hindi-deed questions with thinking on, N samples each (default 2); answers saved with the key for grading. |
+| `kvquality.py register\|reason\|replay\|agents\|compare` | Auto-scored checks for KV cache settings: look-alike deeds in 30k-230k-token registers (mostly without thinking), reasoning with thinking, how much returning agent conversations are re-read, and several agent conversations at once (`agents`: waiting time, total speed, reuse). `compare A.json B.json` pairs two runs item by item. |
 | `grade.py FILE [--set q/n=score[f]] [--note q/n=text]` | Shows a quiz result next to the key, or records grades (2/1/0, `f` = fabricated). |
-| `suite.py MODEL… \| all [--only t1,t2]` | Runs the standard tests from `suite.yaml` on each model (stops and restarts llama-switch around it). |
+| `suite.py MODEL… \| all [--only t1,t2]` | Runs the standard tests from `suite.yaml` on each model (stops and restarts llama-switch around it). `--long` runs the long batch instead. |
 | `report.py [--all]` | Rebuilds `results/SUMMARY.md` from the result files. |
 | `ppl.sh MODEL CORPUS [args]` | Perplexity with the ai-dock build (GPU0 only). |
 | `gguf_meta.py FILE` | GGUF metadata and tensor types (knows newer quant types via Unsloth's gguf-py). |
@@ -65,6 +66,20 @@ run. Do not edit `SUMMARY.md` by hand.
 
 To test a new model: add it to `config.yaml` and `suite.yaml`, run
 `./suite.py <id>`, grade the quiz, run `./report.py`.
+
+### Long batch (on demand)
+
+`./suite.py <id> --long` runs the cache and long-document tests first used on
+Qwen4 on 2026-12-29: `register`, `reason`, `replay`, `agents` and `agents-full`
+(described in `suite.yaml`; `--only` picks some). Everything is scored
+automatically. It takes about 40 minutes on qwen4-35b and longer on slower
+models, so the standard set does not include it. Keep the arguments unchanged
+so results stay comparable, and use `kvquality.py compare` for two runs.
+
+`register` asks mostly without thinking, which is not how the models are used:
+read it as a strict check for lost detail, and `reason` and `agents` for normal
+use. To try a changed setting, start the server yourself (`launch.py <id> --env
+QE_KV_BITS=4 --name kv4`) and run the `kvquality.py` parts by hand.
 
 ## Typical session
 

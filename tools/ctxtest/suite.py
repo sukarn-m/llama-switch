@@ -3,6 +3,10 @@
 
   suite.py MODEL [MODEL ...]      # or: suite.py all
   suite.py all --only ocr,bench   # a subset of the tests
+  suite.py MODEL --long           # the long batch instead (see suite.yaml)
+  suite.py MODEL --long --only reason,agents
+
+The long batch is on demand only: it never runs as part of the standard set.
 
 For each model: launch it exactly as config.yaml says (a production run),
 run its tests, stop it. Each test saves its own result file; a failed test is
@@ -50,13 +54,18 @@ def run(cmd, log):
 
 def main():
     argv = sys.argv[1:]
-    only = None
+    only, long = None, "--long" in argv
+    if long:
+        argv.remove("--long")
     if "--only" in argv:
         i = argv.index("--only")
         only = set(argv[i + 1].split(","))
         del argv[i:i + 2]
     suite = yaml.safe_load(open(os.path.join(HERE, "suite.yaml")))
     models = list(suite["models"]) if argv == ["all"] else argv
+    known = set(suite["long"]) if long else set(COMMANDS)
+    if only and only - known:
+        sys.exit(f"unknown tests: {', '.join(sorted(only - known))}; there are: {', '.join(sorted(known))}")
     if not models:
         sys.exit(__doc__)
     was_active = service("is-active").stdout.strip() == "active"
@@ -68,14 +77,19 @@ def main():
     try:
         for m in models:
             spec = suite["models"].get(m) or {}
-            tests = [t for t in spec.get("tests", suite["defaults"]["tests"]) if not only or t in only]
+            changed = spec.get("long", {})
+            if long and changed is False:
+                print(f"== {m}: no long batch for this model", flush=True)
+                continue
+            long_cmds = {t: ["./kvquality.py", *c.split()] for t, c in {**suite["long"], **changed}.items()} if long else {}
+            tests = [t for t in (long_cmds or spec.get("tests", suite["defaults"]["tests"])) if not only or t in only]
             print(f"== {m}: {', '.join(tests)}", flush=True)
             if not run(["./launch.py", m, "--timeout", "600"], log):
                 failed.append(f"{m}: launch")
                 continue
             for t in tests:
                 extra = (spec.get("extra") or {}).get(t)
-                cmd = COMMANDS[t] + ([json.dumps(extra)] if extra else [])
+                cmd = (long_cmds or COMMANDS)[t] + ([json.dumps(extra)] if extra else [])
                 if t == "pp30k" and not extra:
                     cmd = cmd + [""]  # needle.py takes extra-json positionally after the target
                 if not run(cmd, log):

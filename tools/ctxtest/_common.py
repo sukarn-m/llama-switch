@@ -134,6 +134,9 @@ def save_result(test, params, metrics, data=None):
     return path
 
 
+_tokenizers = {}
+
+
 def props():
     """GET /props of the test server (n_ctx etc.)."""
     with urllib.request.urlopen(URL + "/props", timeout=30) as r:
@@ -141,6 +144,12 @@ def props():
 
 
 def tokenize(text):
+    local = run_record().get("tokenizer")
+    if local:  # QEngine has no /tokenize
+        if local not in _tokenizers:
+            from tokenizers import Tokenizer
+            _tokenizers[local] = Tokenizer.from_file(local)
+        return len(_tokenizers[local].encode(text, add_special_tokens=False).ids)
     req = urllib.request.Request(URL + "/tokenize", json.dumps({"content": text}).encode(),
                                  {"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=600) as r:

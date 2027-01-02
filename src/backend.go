@@ -1256,15 +1256,15 @@ func (bm *BackendManager) sweepIdle(idleLimit time.Duration) {
 
 // ── Backend accessors ────────────────────────
 
-// LoadedModels returns IDs of all currently loaded backends.
-func (bm *BackendManager) LoadedModels() []string {
+// LoadedBackends returns the running backends in no particular order.
+func (bm *BackendManager) LoadedBackends() []*Backend {
 	bm.mu.RLock()
 	defer bm.mu.RUnlock()
-	ids := make([]string, 0, len(bm.backends))
-	for id := range bm.backends {
-		ids = append(ids, id)
+	list := make([]*Backend, 0, len(bm.backends))
+	for _, b := range bm.backends {
+		list = append(list, b)
 	}
-	return ids
+	return list
 }
 
 // LoadedModelsSet returns a set of loaded model IDs for fast lookup.

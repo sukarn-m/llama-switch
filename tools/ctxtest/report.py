@@ -44,6 +44,8 @@ def kind(doc):
         return "needle:" + (doc["params"].get("tag") or "untagged")
     if doc["test"] == "quiz":
         return "quiz:" + doc["params"]["quiz_version"]
+    if doc["test"].startswith("kvquality-") and doc["params"].get("tag"):
+        return f"{doc['test']}:{doc['params']['tag']}"
     return doc["test"]
 
 
@@ -87,6 +89,22 @@ def main():
                f"{om['fields_found']}/{om['fields_total']}" if om else "–", fmt(om.get("wall_s"), ".1f"),
                fmt(quiz_s), fmt(qm.get("fabrications") if qm.get("graded") else None)]
         out.append("| " + " | ".join(row) + " |")
+
+    rows = []
+    for m in models:
+        for k in sorted(k for mm, k in latest if mm == m and k.startswith("kvquality-")):
+            d = latest[(m, k)]
+            x = d["metrics"]
+            note = [f"{n} {v}" for n, v in x["by_kind"].items()] if k.split(":")[0] in (
+                "kvquality-register", "kvquality-reason") else []
+            note += [f"{label} {x[key]}{unit}" for key, label, unit in (
+                ("reused", "reused", ""), ("total_gen_tps", "total", " t/s"), ("return_first_median_s", "first token", " s"),
+                ("longest_pause_s", "longest pause", " s")) if key in x]
+            think = " (all with thinking)" if d["params"].get("think_all") else ""
+            rows.append(f"| {m} | {k[10:]}{think} | {x['score']} | {'/'.join(map(str, x['min_free_mib']))} | {', '.join(note)} |")
+    if rows:
+        out += ["", "## Long batch (`suite.py MODEL --long`)", "",
+                "| Model | Part | Score | Min free GPU0/GPU1 MiB | Details |", "|---|---|---|---|---|", *rows]
 
     out += ["", "## Per model", ""]
     for m in models:
